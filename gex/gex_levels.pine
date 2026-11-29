@@ -1,13 +1,13 @@
 //@version=6
 // Naive GEX Levels: call/put walls, gamma flip zones and +/- GEX nodes.
-// Levels are computed off-chart from CBOE's delayed options chain (gex/gex_levels.py)
-// and pushed into the DATA_* strings below. Futures charts (NQ, MNQ) get the
-// index levels converted to futures prices automatically.
+// Levels are computed off-chart from options chains (QQQ via Alpaca, NDX via CBOE)
+// by gex/gex_levels.py and pushed into the DATA_* strings below. Futures charts
+// (NQ, MNQ) get the levels converted to futures prices automatically.
 indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_count = 200, max_labels_count = 200, max_boxes_count = 50)
 
 // ───── DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
 string DATA_NDX = ""
-string DATA_QQQ = ""
+string DATA_QQQ = "asof=2026-11-29 08:58 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.58,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
 
 // ───── INPUTS ─────
 string G_DATA = "Data"

@@ -1,0 +1,67 @@
+{
+  "underlying": "QQQ",
+  "spot": 650.8,
+  "asof": "2026-11-29 08:58 (OI 2026-11-25)",
+  "generated": "2026-11-29 08:58",
+  "net_gex_bn": -0.868,
+  "call_wall": {
+    "strike": 680.0,
+    "gex_bn": 0.231
+  },
+  "put_wall": {
+    "strike": 640.0,
+    "gex_bn": -0.293
+  },
+  "pos_nodes": [
+    {
+      "strike": 700.0,
+      "gex_bn": 0.198
+    },
+    {
+      "strike": 670.0,
+      "gex_bn": 0.153
+    },
+    {
+      "strike": 690.0,
+      "gex_bn": 0.107
+    },
+    {
+      "strike": 655.0,
+      "gex_bn": 0.068
+    },
+    {
+      "strike": 695.0,
+      "gex_bn": 0.062
+    }
+  ],
+  "neg_nodes": [
+    {
+      "strike": 630.0,
+      "gex_bn": -0.287
+    },
+    {
+      "strike": 600.0,
+      "gex_bn": -0.284
+    },
+    {
+      "strike": 610.0,
+      "gex_bn": -0.253
+    },
+    {
+      "strike": 635.0,
+      "gex_bn": -0.253
+    },
+    {
+      "strike": 620.0,
+      "gex_bn": -0.24
+    }
+  ],
+  "flips": [
+    {
+      "level": 657.58,
+      "lo": 657.31,
+      "hi": 657.96,
+      "positive_above": true
+    }
+  ]
+}

@@ -23,9 +23,9 @@ string G_CP = "Profiles on candles"
 bool iShowCandleVP = input.bool(true, "Volume profile (right of candle)", group = G_CP)
 bool iShowCandleDP = input.bool(true, "Delta profile (left of candle)", group = G_CP)
 bool iShowCandlePoc = input.bool(true, "Mark each candle's POC", group = G_CP)
-int iCandleBars = input.int(20, "Draw on last N candles", minval = 1, maxval = 33, group = G_CP, tooltip = "TradingView allows 100 profile shapes per script and each candle uses up to 3.")
+int iCandleBars = input.int(12, "Draw on last N candles", minval = 1, maxval = 33, group = G_CP, tooltip = "TradingView allows 100 profile shapes per script and each candle uses up to 3.")
 int iCandleW = input.int(48, "Max profile width (% of bar)", minval = 5, maxval = 100, group = G_CP)
-int iProfTransp = input.int(35, "Profile transparency", minval = 0, maxval = 95, group = G_CP)
+int iProfTransp = input.int(65, "Profile transparency", minval = 0, maxval = 95, group = G_CP)
 
 string G_SP = "Session volume profile"
 bool iShowSVP = input.bool(true, "Show session profile", group = G_SP)
@@ -39,9 +39,12 @@ bool iShowSvpLines = input.bool(true, "POC / VAH / VAL lines", group = G_SP)
 
 string G_IMB = "Stacked imbalances"
 bool iShowStacked = input.bool(true, "Show stacked imbalance zones", group = G_IMB)
-int iStackMin = input.int(3, "Min rows in a stack", minval = 2, maxval = 10, group = G_IMB)
+int iStackMin = input.int(4, "Min rows in a stack", minval = 2, maxval = 10, group = G_IMB)
 bool iExtendZones = input.bool(true, "Extend zones until price closes through", group = G_IMB)
-int iMaxZones = input.int(30, "Max zones kept", minval = 1, maxval = 100, group = G_IMB)
+bool iKeepBroken = input.bool(false, "Keep zones after price closes through", group = G_IMB)
+int iMaxZones = input.int(10, "Max zones kept", minval = 1, maxval = 100, group = G_IMB)
+bool iZoneText = input.bool(false, "Zone text labels", group = G_IMB)
+int iZoneTransp = input.int(88, "Zone transparency", minval = 0, maxval = 98, group = G_IMB)
 
 string G_ABS = "Absorption"
 bool iShowAbs = input.bool(true, "Show absorption", group = G_ABS)
@@ -136,7 +139,7 @@ if hasFp and bar_index > last_bar_index - iCandleBars and (iShowCandleVP or iSho
         if iShowCandlePoc
             volume_row p = fp.poc()
             float pm = (p.up_price() + p.down_price()) / 2
-            line.new(t0 - int(wMax), pm, t0 + int(wMax), pm, xloc.bar_time, color = iPocCol, width = 2, force_overlay = true)
+            line.new(t0 - int(wMax), pm, t0 + int(wMax), pm, xloc.bar_time, color = iPocCol, width = 1, force_overlay = true)
 
 // ───── STACKED IMBALANCES ─────
 type Zone
@@ -150,20 +153,36 @@ type Zone
 var array<Zone> zones = array.new<Zone>()
 
 addZone(float bot, float top, bool bull, int count) =>
-    color c = bull ? iPosCol : iNegCol
-    box b = box.new(bar_index, top, bar_index + 1, bot, border_color = color.new(c, 40), bgcolor = color.new(c, 75), xloc = xloc.bar_index, text = (bull ? "Buy" : "Sell") + " imbalance x" + str.tostring(count), text_size = size.tiny, text_color = color.new(iTextCol, 20), text_halign = text.align_left, force_overlay = true)
-    zones.push(Zone.new(b, top, bot, bull, bar_index, true))
-    if zones.size() > iMaxZones
-        zones.shift().b.delete()
+    // merge into an overlapping live zone on the same side instead of stacking boxes
+    bool merged = false
+    for z in zones
+        if not merged and z.live and z.bull == bull and bot <= z.top and top >= z.bot
+            z.top := math.max(z.top, top)
+            z.bot := math.min(z.bot, bot)
+            z.b.set_top(z.top)
+            z.b.set_bottom(z.bot)
+            merged := true
+    if not merged
+        color c = bull ? iPosCol : iNegCol
+        string txt = iZoneText ? (bull ? "Buy" : "Sell") + " imb x" + str.tostring(count) : ""
+        box b = box.new(bar_index, top, bar_index + 1, bot, border_color = color.new(c, 55), bgcolor = color.new(c, iZoneTransp), xloc = xloc.bar_index, text = txt, text_size = size.tiny, text_color = c, text_halign = text.align_right, force_overlay = true)
+        zones.push(Zone.new(b, top, bot, bull, bar_index, true))
+        if zones.size() > iMaxZones
+            zones.shift().b.delete()
 
 if hasFp and iShowStacked
-    // keep live zones extended; stop when price closes through
-    for z in zones
-        if z.live and z.born < bar_index
-            if (z.bull and close < z.bot) or (not z.bull and close > z.top)
-                z.live := false
-            else if iExtendZones
-                z.b.set_right(bar_index + 1)
+    // extend live zones; once price closes through a zone it is removed (or frozen if kept)
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            if z.live and z.born < bar_index
+                if (z.bull and close < z.bot) or (not z.bull and close > z.top)
+                    z.live := false
+                    if not iKeepBroken
+                        z.b.delete()
+                        zones.remove(i)
+                else if iExtendZones
+                    z.b.set_right(bar_index + 1)
     array<volume_row> rows = sortedRows(fp)
     int buyRun = 0
     int sellRun = 0

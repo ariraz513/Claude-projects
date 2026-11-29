@@ -42,6 +42,57 @@ def fetch_chain(underlying):
         return json.load(r)
 
 
+def _alpaca_get(url, params):
+    """GET one Alpaca endpoint, following next_page_token. Yields each page.
+    Key ID comes from ALPACA_KEY_ID; the secret header (APCA-API-SECRET-KEY) is
+    read from ALPACA_SECRET_KEY if set, otherwise it is injected by the cloud proxy."""
+    import os
+    import urllib.parse
+    headers = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"], "Accept": "application/json"}
+    if os.environ.get("ALPACA_SECRET_KEY"):
+        headers["APCA-API-SECRET-KEY"] = os.environ["ALPACA_SECRET_KEY"]
+    params = dict(params)
+    while True:
+        req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            page = json.load(r)
+        yield page
+        if not page.get("next_page_token"):
+            return
+        params["page_token"] = page["next_page_token"]
+
+
+def fetch_alpaca_chain(underlying, max_dte=90, range_pct=0.12):
+    """Build a CBOE-shaped chain from Alpaca: open interest from the contracts
+    endpoint, gamma + IV from the (free, indicative) options snapshots."""
+    now = dt.date.today()
+    snap = next(_alpaca_get(f"https://data.alpaca.markets/v2/stocks/{underlying}/snapshot", {"feed": "iex"}))
+    spot = float((snap.get("latestTrade") or {}).get("p") or snap["dailyBar"]["c"])
+    window = {
+        "expiration_date_gte": now.isoformat(),
+        "expiration_date_lte": (now + dt.timedelta(days=max_dte)).isoformat(),
+        "strike_price_gte": f"{spot * (1 - range_pct):.2f}",
+        "strike_price_lte": f"{spot * (1 + range_pct):.2f}",
+    }
+    oi, oi_date = {}, None
+    for page in _alpaca_get("https://paper-api.alpaca.markets/v2/options/contracts",
+                            {"underlying_symbols": underlying, "status": "active", "limit": 10000, **window}):
+        for c in page.get("option_contracts", []):
+            if c.get("open_interest"):
+                oi[c["symbol"]] = float(c["open_interest"])
+                oi_date = max(oi_date or "", c.get("open_interest_date") or "")
+    options = []
+    for page in _alpaca_get(f"https://data.alpaca.markets/v1beta1/options/snapshots/{underlying}",
+                            {"feed": "indicative", "limit": 1000, **window}):
+        for sym, s in (page.get("snapshots") or {}).items():
+            g = s.get("greeks") or {}
+            if sym in oi and g.get("gamma") is not None:
+                options.append({"option": sym, "open_interest": oi[sym],
+                                "gamma": g["gamma"], "iv": s.get("impliedVolatility") or 0})
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M") + (f" (OI {oi_date})" if oi_date else "")
+    return {"timestamp": stamp, "data": {"current_price": spot, "options": options}}
+
+
 def parse_contracts(chain, now, max_dte):
     data = chain["data"]
     spot = float(data.get("current_price") or data.get("close"))
@@ -156,6 +207,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("underlying", nargs="?", default="NDX")
     ap.add_argument("--file", help="read chain JSON from a file instead of fetching")
+    ap.add_argument("--source", choices=["cboe", "alpaca"], default="cboe",
+                    help="cboe (free, blocked from cloud IPs) or alpaca (needs ALPACA_KEY_ID)")
     ap.add_argument("--max-dte", type=int, default=90)
     ap.add_argument("--range", type=float, default=0.08, help="strike/profile range around spot (fraction)")
     ap.add_argument("--nodes", type=int, default=5)
@@ -163,7 +216,12 @@ def main():
     a = ap.parse_args()
 
     u = a.underlying.upper()
-    chain = json.loads(Path(a.file).read_text()) if a.file else fetch_chain(u)
+    if a.file:
+        chain = json.loads(Path(a.file).read_text())
+    elif a.source == "alpaca":
+        chain = fetch_alpaca_chain(u, max_dte=a.max_dte, range_pct=a.range * 1.5)
+    else:
+        chain = fetch_chain(u)
     lv = compute(u, chain, max_dte=a.max_dte, range_pct=a.range, nodes=a.nodes)
     s = to_pine_string(lv)
     (HERE / "levels").mkdir(exist_ok=True)

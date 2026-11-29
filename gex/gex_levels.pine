@@ -7,10 +7,11 @@ indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_coun
 
 // ───── DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
 string DATA_NDX = ""
+string DATA_QQQ = ""
 
 // ───── INPUTS ─────
 string G_DATA = "Data"
-string iUnderlying = input.string("Auto", "Underlying", options = ["Auto", "NDX"], group = G_DATA, tooltip = "Auto: NQ, MNQ and NDX charts use NDX levels.")
+string iUnderlying = input.string("Auto", "Underlying", options = ["Auto", "NDX", "QQQ"], group = G_DATA, tooltip = "Auto: NQ/MNQ charts use NDX levels when available, otherwise QQQ levels. NDX and QQQ charts use their own.")
 string iConvert = input.string("Auto ratio", "Index → chart price", options = ["Auto ratio", "Fixed offset", "None"], group = G_DATA, tooltip = "Auto ratio: scales index levels by the live futures/index ratio (frozen at the last regular-session bar overnight). Fixed offset: adds the points below. None: plot raw index strikes.")
 float iOffset = input.float(0.0, "Fixed offset (points)", group = G_DATA)
 
@@ -34,10 +35,10 @@ string iLabelSize = input.string("small", "Label size", options = ["tiny", "smal
 bool iTable = input.bool(true, "Info table", group = G_STY)
 
 // ───── SYMBOL RESOLUTION ─────
-bool isNdxChart = syminfo.root == "NQ" or syminfo.root == "MNQ" or syminfo.ticker == "NDX"
-string UND = iUnderlying != "Auto" ? iUnderlying : isNdxChart ? "NDX" : ""
-string REF = UND == "NDX" ? "NASDAQ:NDX" : ""
-string DATA = UND == "NDX" ? DATA_NDX : ""
+bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
+string UND = iUnderlying != "Auto" ? iUnderlying : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (DATA_NDX != "" ? "NDX" : "QQQ") : ""
+string REF = UND == "NDX" ? "NASDAQ:NDX" : UND == "QQQ" ? "NASDAQ:QQQ" : ""
+string DATA = UND == "NDX" ? DATA_NDX : UND == "QQQ" ? DATA_QQQ : ""
 bool isRef = REF == "" or syminfo.ticker == str.replace(REF, "NASDAQ:", "")
 
 // futures/index ratio, updated only on bars where the index actually printed
@@ -151,6 +152,6 @@ if barstate.islast
             gTable.cell(1, 3, fmtGex(net), text_color = posRegime ? iPosCol : iNegCol, text_size = size.small)
             gTable.cell(0, 4, "Regime", text_color = color.gray, text_size = size.small)
             gTable.cell(1, 4, posRegime ? "Calmer, mean-reverting" : "Volatile, trending", text_color = color.white, text_size = size.small)
-            string convTxt = iConvert == "None" or isRef ? "none" : iConvert == "Fixed offset" ? "offset " + str.tostring(iOffset) : na(ratio) ? "ratio n/a" : "x" + str.tostring(ratio, "#.#####")
+            string convTxt = iConvert == "None" or isRef ? "none" : iConvert == "Fixed offset" ? "offset " + str.tostring(iOffset) : na(ratio) ? "ratio n/a" : "x" + str.tostring(ratio, "#.####")
             gTable.cell(0, 5, "Conversion", text_color = color.gray, text_size = size.small)
             gTable.cell(1, 5, convTxt, text_color = color.white, text_size = size.small)

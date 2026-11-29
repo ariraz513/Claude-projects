@@ -10,7 +10,7 @@
 - TradingView script ID: `USER;f48be75451dd4d4eaf6b4f4b06b957d4`
 
 ## Daily push
-1. `python3 gex/gex_levels.py NDX` (needs network access to `cdn.cboe.com`)
+1. `python3 gex/gex_levels.py NDX` (needs network access to `cdn-api.cboe.com`)
 2. Push the updated `gex/gex_levels.pine` to the script ID above with the TradingView MCP
    `update-pine-script` tool.
 

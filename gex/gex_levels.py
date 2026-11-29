@@ -36,7 +36,7 @@ OPT_RE = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
 
 def fetch_chain(underlying):
     sym = CBOE_SYMBOL.get(underlying, underlying)
-    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{sym}.json"
+    url = f"https://cdn-api.cboe.com/api/global/delayed_quotes/options/{sym}.json"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (gex-levels)"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)

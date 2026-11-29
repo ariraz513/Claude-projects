@@ -1,0 +1,395 @@
+//@version=6
+// Order Flow Suite: footprint-based order flow for NQ (works on any symbol with footprint data).
+// Pane: bar delta / cumulative delta. On the candles: per-candle volume + delta profiles,
+// session volume profile (POC/VAH/VAL), stacked imbalance zones, absorption, delta divergence,
+// and order-flow reactions at the GEX levels pushed by gex/gex_levels.py.
+indicator("Order Flow Suite", shorttitle = "OF", overlay = false, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_polylines_count = 100)
+
+// ───── GEX DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
+string DATA_NDX = ""
+string DATA_QQQ = "asof=2026-11-29 05:28 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.53,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
+
+// ───── INPUTS ─────
+string G_FP = "Footprint"
+int iTicks = input.int(4, "Ticks per row", minval = 1, group = G_FP, tooltip = "NQ tick = 0.25, so 4 ticks = 1-point rows.")
+int iVaPct = input.int(70, "Value area %", minval = 1, maxval = 100, group = G_FP)
+int iImbPct = input.int(300, "Imbalance %", minval = 100, group = G_FP, tooltip = "A row is imbalanced when one side trades at least this % of the opposite side (diagonal comparison).")
+
+string G_PANE = "Delta pane"
+string iPane = input.string("Cumulative delta", "Pane shows", options = ["Cumulative delta", "Bar delta", "Both"], group = G_PANE)
+bool iCvdReset = input.bool(true, "Reset cumulative delta each session", group = G_PANE)
+
+string G_CP = "Profiles on candles"
+bool iShowCandleVP = input.bool(true, "Volume profile (right of candle)", group = G_CP)
+bool iShowCandleDP = input.bool(true, "Delta profile (left of candle)", group = G_CP)
+bool iShowCandlePoc = input.bool(true, "Mark each candle's POC", group = G_CP)
+int iCandleBars = input.int(20, "Draw on last N candles", minval = 1, maxval = 33, group = G_CP, tooltip = "TradingView allows 100 profile shapes per script and each candle uses up to 3.")
+int iCandleW = input.int(48, "Max profile width (% of bar)", minval = 5, maxval = 100, group = G_CP)
+int iProfTransp = input.int(35, "Profile transparency", minval = 0, maxval = 95, group = G_CP)
+
+string G_SP = "Session volume profile"
+bool iShowSVP = input.bool(true, "Show session profile", group = G_SP)
+string iSvpAnchor = input.string("Session start", "Anchor", options = ["Session start", "Right of price"], group = G_SP)
+int iSvpRows = input.int(50, "Rows", minval = 10, maxval = 150, group = G_SP)
+int iSvpWidth = input.int(40, "Width (bars)", minval = 5, maxval = 300, group = G_SP)
+int iSvpOffset = input.int(40, "Offset when right of price (bars)", minval = 0, maxval = 300, group = G_SP)
+bool iSvpDeltaColor = input.bool(false, "Color rows by delta instead of value area", group = G_SP)
+int iSvpTransp = input.int(60, "Row transparency", minval = 0, maxval = 95, group = G_SP)
+bool iShowSvpLines = input.bool(true, "POC / VAH / VAL lines", group = G_SP)
+
+string G_IMB = "Stacked imbalances"
+bool iShowStacked = input.bool(true, "Show stacked imbalance zones", group = G_IMB)
+int iStackMin = input.int(3, "Min rows in a stack", minval = 2, maxval = 10, group = G_IMB)
+bool iExtendZones = input.bool(true, "Extend zones until price closes through", group = G_IMB)
+int iMaxZones = input.int(30, "Max zones kept", minval = 1, maxval = 100, group = G_IMB)
+
+string G_ABS = "Absorption"
+bool iShowAbs = input.bool(true, "Show absorption", group = G_ABS)
+float iAbsVolMult = input.float(1.5, "Volume ≥ x average", minval = 1.0, step = 0.1, group = G_ABS)
+float iAbsRange = input.float(1.0, "Range ≤ x ATR", minval = 0.1, step = 0.1, group = G_ABS)
+int iAbsLen = input.int(20, "Average length", minval = 2, group = G_ABS)
+
+string G_DIV = "Delta divergence"
+bool iShowDiv = input.bool(true, "Show price vs cumulative delta divergence", group = G_DIV)
+int iPivLb = input.int(5, "Swing lookback (bars each side)", minval = 2, maxval = 30, group = G_DIV)
+
+string G_GEX = "GEX level reactions"
+bool iShowGex = input.bool(true, "Show order flow at GEX levels", group = G_GEX)
+string iGexUnd = input.string("Auto", "GEX underlying", options = ["Auto", "NDX", "QQQ"], group = G_GEX)
+int iTolTicks = input.int(8, "Touch tolerance (ticks)", minval = 0, group = G_GEX)
+int iCooldown = input.int(6, "Bars between signals per level", minval = 1, group = G_GEX)
+
+string G_COL = "Colors"
+color iPosCol = input.color(#22c55e, "Positive / buying", group = G_COL)
+color iNegCol = input.color(#ef4444, "Negative / selling", group = G_COL)
+color iVolCol = input.color(#94a3b8, "Volume", group = G_COL)
+color iVaCol = input.color(#60a5fa, "Value area", group = G_COL)
+color iPocCol = input.color(#facc15, "POC", group = G_COL)
+color iAbsBullCol = input.color(#38bdf8, "Bullish absorption", group = G_COL)
+color iAbsBearCol = input.color(#e879f9, "Bearish absorption", group = G_COL)
+color iTextCol = input.color(color.white, "Label text", group = G_COL)
+
+// ───── FOOTPRINT ─────
+footprint fp = request.footprint(iTicks, iVaPct, iImbPct)
+bool hasFp = not na(fp)
+float bDelta = hasFp ? fp.delta() : na
+float bVol = hasFp ? fp.total_volume() : volume
+bool newSess = session.isfirstbar
+int barMs = timeframe.in_seconds() * 1000
+
+sortedRows(footprint f) =>
+    array<volume_row> rows = f.rows()
+    array<float> lows = array.new<float>()
+    for r in rows
+        lows.push(r.down_price())
+    array<int> idx = lows.sort_indices(order.ascending)
+    array<volume_row> out = array.new<volume_row>()
+    for i in idx
+        out.push(rows.get(i))
+    out
+
+// ───── DELTA PANE ─────
+var float cvd = 0.0
+if iCvdReset and newSess
+    cvd := 0.0
+cvd += nz(bDelta)
+
+plot(iPane != "Cumulative delta" ? bDelta : na, "Bar delta", nz(bDelta) >= 0 ? iPosCol : iNegCol, style = plot.style_columns)
+plot(iPane != "Bar delta" ? cvd : na, "Cumulative delta", cvd >= nz(cvd[1]) ? iPosCol : iNegCol, 2)
+hline(0, "Zero", color.new(color.gray, 50), hline.style_dotted)
+
+// ───── PROFILES ON CANDLES ─────
+if hasFp and bar_index > last_bar_index - iCandleBars and (iShowCandleVP or iShowCandleDP or iShowCandlePoc)
+    array<volume_row> rows = sortedRows(fp)
+    int n = rows.size()
+    if n > 0
+        float maxVol = 0.0
+        float maxAbsD = 0.0
+        for r in rows
+            maxVol := math.max(maxVol, r.total_volume())
+            maxAbsD := math.max(maxAbsD, math.abs(r.delta()))
+        float wMax = barMs * iCandleW / 100.0
+        int t0 = time
+        float lo = rows.first().down_price()
+        float hi = rows.last().up_price()
+        array<chart.point> vp = array.from(chart.point.from_time(t0, lo))
+        array<chart.point> dPos = array.from(chart.point.from_time(t0, lo))
+        array<chart.point> dNeg = array.from(chart.point.from_time(t0, lo))
+        for r in rows
+            int wv = maxVol > 0 ? int(wMax * r.total_volume() / maxVol) : 0
+            float d = r.delta()
+            int wd = maxAbsD > 0 ? int(wMax * math.abs(d) / maxAbsD) : 0
+            vp.push(chart.point.from_time(t0 + wv, r.down_price()))
+            vp.push(chart.point.from_time(t0 + wv, r.up_price()))
+            dPos.push(chart.point.from_time(t0 - (d > 0 ? wd : 0), r.down_price()))
+            dPos.push(chart.point.from_time(t0 - (d > 0 ? wd : 0), r.up_price()))
+            dNeg.push(chart.point.from_time(t0 - (d < 0 ? wd : 0), r.down_price()))
+            dNeg.push(chart.point.from_time(t0 - (d < 0 ? wd : 0), r.up_price()))
+        vp.push(chart.point.from_time(t0, hi))
+        dPos.push(chart.point.from_time(t0, hi))
+        dNeg.push(chart.point.from_time(t0, hi))
+        if iShowCandleVP
+            polyline.new(vp, false, true, xloc.bar_time, color.new(iVolCol, 100), color.new(iVolCol, iProfTransp), force_overlay = true)
+        if iShowCandleDP
+            polyline.new(dPos, false, true, xloc.bar_time, color.new(iPosCol, 100), color.new(iPosCol, iProfTransp), force_overlay = true)
+            polyline.new(dNeg, false, true, xloc.bar_time, color.new(iNegCol, 100), color.new(iNegCol, iProfTransp), force_overlay = true)
+        if iShowCandlePoc
+            volume_row p = fp.poc()
+            float pm = (p.up_price() + p.down_price()) / 2
+            line.new(t0 - int(wMax), pm, t0 + int(wMax), pm, xloc.bar_time, color = iPocCol, width = 2, force_overlay = true)
+
+// ───── STACKED IMBALANCES ─────
+type Zone
+    box b
+    float top
+    float bot
+    bool bull
+    int born
+    bool live
+
+var array<Zone> zones = array.new<Zone>()
+
+addZone(float bot, float top, bool bull, int count) =>
+    color c = bull ? iPosCol : iNegCol
+    box b = box.new(bar_index, top, bar_index + 1, bot, border_color = color.new(c, 40), bgcolor = color.new(c, 75), xloc = xloc.bar_index, text = (bull ? "Buy" : "Sell") + " imbalance x" + str.tostring(count), text_size = size.tiny, text_color = color.new(iTextCol, 20), text_halign = text.align_left, force_overlay = true)
+    zones.push(Zone.new(b, top, bot, bull, bar_index, true))
+    if zones.size() > iMaxZones
+        zones.shift().b.delete()
+
+if hasFp and iShowStacked
+    // keep live zones extended; stop when price closes through
+    for z in zones
+        if z.live and z.born < bar_index
+            if (z.bull and close < z.bot) or (not z.bull and close > z.top)
+                z.live := false
+            else if iExtendZones
+                z.b.set_right(bar_index + 1)
+    array<volume_row> rows = sortedRows(fp)
+    int buyRun = 0
+    int sellRun = 0
+    float buyBot = na
+    float sellBot = na
+    float buyTop = na
+    float sellTop = na
+    for r in rows
+        if r.has_buy_imbalance()
+            buyBot := buyRun == 0 ? r.down_price() : buyBot
+            buyTop := r.up_price()
+            buyRun += 1
+        else
+            if buyRun >= iStackMin
+                addZone(buyBot, buyTop, true, buyRun)
+            buyRun := 0
+        if r.has_sell_imbalance()
+            sellBot := sellRun == 0 ? r.down_price() : sellBot
+            sellTop := r.up_price()
+            sellRun += 1
+        else
+            if sellRun >= iStackMin
+                addZone(sellBot, sellTop, false, sellRun)
+            sellRun := 0
+    if buyRun >= iStackMin
+        addZone(buyBot, buyTop, true, buyRun)
+    if sellRun >= iStackMin
+        addZone(sellBot, sellTop, false, sellRun)
+
+// ───── ABSORPTION ─────
+float atr = ta.atr(14)
+float avgVol = ta.sma(bVol, iAbsLen)
+bool absSetup = iShowAbs and hasFp and bVol > avgVol * iAbsVolMult and (high - low) < atr * iAbsRange
+float midBar = (high + low) / 2
+bool absBull = absSetup and bDelta < 0 and close >= midBar
+bool absBear = absSetup and bDelta > 0 and close <= midBar
+plotshape(absBull, "Bullish absorption (sellers absorbed)", shape.diamond, location.belowbar, iAbsBullCol, size = size.tiny, text = "Abs", textcolor = iAbsBullCol, force_overlay = true)
+plotshape(absBear, "Bearish absorption (buyers absorbed)", shape.diamond, location.abovebar, iAbsBearCol, size = size.tiny, text = "Abs", textcolor = iAbsBearCol, force_overlay = true)
+
+// ───── DELTA DIVERGENCE ─────
+float ph = ta.pivothigh(high, iPivLb, iPivLb)
+float pl = ta.pivotlow(low, iPivLb, iPivLb)
+float cvdPiv = cvd[iPivLb]
+var float lastPh = na
+var float lastPhCvd = na
+var float lastPl = na
+var float lastPlCvd = na
+if iCvdReset and newSess
+    lastPh := na
+    lastPhCvd := na
+    lastPl := na
+    lastPlCvd := na
+bool bearDiv = false
+bool bullDiv = false
+if not na(ph)
+    bearDiv := not na(lastPh) and ph > lastPh and cvdPiv < lastPhCvd
+    lastPh := ph
+    lastPhCvd := cvdPiv
+if not na(pl)
+    bullDiv := not na(lastPl) and pl < lastPl and cvdPiv > lastPlCvd
+    lastPl := pl
+    lastPlCvd := cvdPiv
+plotshape(iShowDiv and bearDiv, "Bearish delta divergence", shape.triangledown, location.abovebar, iNegCol, offset = -iPivLb, size = size.tiny, text = "Div", textcolor = iNegCol, force_overlay = true)
+plotshape(iShowDiv and bullDiv, "Bullish delta divergence", shape.triangleup, location.belowbar, iPosCol, offset = -iPivLb, size = size.tiny, text = "Div", textcolor = iPosCol, force_overlay = true)
+
+// ───── SESSION VOLUME PROFILE ─────
+var map<float, float> svpVol = map.new<float, float>()
+var map<float, float> svpDelta = map.new<float, float>()
+var int sessStartBar = 0
+if newSess
+    svpVol.clear()
+    svpDelta.clear()
+    sessStartBar := bar_index
+if hasFp and iShowSVP
+    for r in fp.rows()
+        float k = math.round_to_mintick(r.down_price())
+        svpVol.put(k, nz(svpVol.get(k)) + r.total_volume())
+        svpDelta.put(k, nz(svpDelta.get(k)) + r.delta())
+
+var array<box> svpBoxes = array.new<box>()
+var array<line> svpLines = array.new<line>()
+var array<label> svpLabels = array.new<label>()
+if barstate.islast and iShowSVP
+    for b in svpBoxes
+        b.delete()
+    for l in svpLines
+        l.delete()
+    for lb in svpLabels
+        lb.delete()
+    svpBoxes.clear()
+    svpLines.clear()
+    svpLabels.clear()
+    if svpVol.size() > 0
+        array<float> keys = svpVol.keys()
+        float rowH = syminfo.mintick * iTicks
+        float kMin = keys.min()
+        float span = keys.max() + rowH - kMin
+        float binH = math.max(rowH, span / iSvpRows)
+        int nb = math.max(1, int(math.ceil(span / binH)))
+        array<float> bv = array.new<float>(nb, 0.0)
+        array<float> bd = array.new<float>(nb, 0.0)
+        for k in keys
+            int i = math.min(nb - 1, int((k - kMin) / binH))
+            bv.set(i, bv.get(i) + svpVol.get(k))
+            bd.set(i, bd.get(i) + svpDelta.get(k))
+        float vmax = bv.max()
+        int poc = bv.indexof(vmax)
+        float total = bv.sum()
+        float acc = vmax
+        int vaLo = poc
+        int vaHi = poc
+        while acc < total * iVaPct / 100 and (vaLo > 0 or vaHi < nb - 1)
+            float upV = vaHi < nb - 1 ? bv.get(vaHi + 1) : -1.0
+            float dnV = vaLo > 0 ? bv.get(vaLo - 1) : -1.0
+            if upV >= dnV
+                vaHi += 1
+                acc += upV
+            else
+                vaLo -= 1
+                acc += dnV
+        int x0 = iSvpAnchor == "Session start" ? sessStartBar : bar_index + iSvpOffset
+        for i = 0 to nb - 1
+            float v = bv.get(i)
+            if v > 0
+                int w = math.max(1, int(math.round(iSvpWidth * v / vmax)))
+                bool inVa = i >= vaLo and i <= vaHi
+                color base = iSvpDeltaColor ? (bd.get(i) >= 0 ? iPosCol : iNegCol) : i == poc ? iPocCol : inVa ? iVaCol : iVolCol
+                color c = color.new(base, inVa or i == poc ? iSvpTransp : math.min(95, iSvpTransp + 20))
+                svpBoxes.push(box.new(x0, kMin + (i + 1) * binH, x0 + w, kMin + i * binH, border_color = c, border_width = 1, bgcolor = c, xloc = xloc.bar_index, force_overlay = true))
+        if iShowSvpLines
+            float pocPx = kMin + (poc + 0.5) * binH
+            float vahPx = kMin + (vaHi + 1) * binH
+            float valPx = kMin + vaLo * binH
+            int xr = bar_index + 2
+            svpLines.push(line.new(sessStartBar, pocPx, xr, pocPx, color = iPocCol, width = 2, force_overlay = true))
+            svpLines.push(line.new(sessStartBar, vahPx, xr, vahPx, color = iVaCol, style = line.style_dashed, force_overlay = true))
+            svpLines.push(line.new(sessStartBar, valPx, xr, valPx, color = iVaCol, style = line.style_dashed, force_overlay = true))
+            svpLabels.push(label.new(xr, pocPx, "Session POC " + str.tostring(pocPx, format.mintick), color = color.new(iPocCol, 20), textcolor = color.black, style = label.style_label_left, size = size.tiny, tooltip = "Point of control: the price with the most volume this session. Acts as a magnet; price often returns to it.", force_overlay = true))
+            svpLabels.push(label.new(xr, vahPx, "VAH " + str.tostring(vahPx, format.mintick), color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area high: top of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance above it is bullish.", force_overlay = true))
+            svpLabels.push(label.new(xr, valPx, "VAL " + str.tostring(valPx, format.mintick), color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area low: bottom of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance below it is bearish.", force_overlay = true))
+
+// ───── ORDER FLOW AT GEX LEVELS ─────
+bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
+string UND = iGexUnd != "Auto" ? iGexUnd : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (DATA_NDX != "" ? "NDX" : "QQQ") : ""
+string REF = UND == "NDX" ? "NASDAQ:NDX" : UND == "QQQ" ? "NASDAQ:QQQ" : ""
+string GDATA = UND == "NDX" ? DATA_NDX : UND == "QQQ" ? DATA_QQQ : ""
+bool isRef = REF == "" or syminfo.ticker == str.replace(REF, "NASDAQ:", "")
+float refGap = request.security(REF == "" ? syminfo.tickerid : REF, timeframe.period, close, gaps = barmerge.gaps_on, ignore_invalid_symbol = true)
+var float ratio = na
+if not na(refGap) and refGap > 0
+    ratio := close / refGap
+
+parseLevel(string data, string tag) =>
+    float v = na
+    if data != ""
+        for part in str.split(data, "|")
+            array<string> f = str.split(part, ",")
+            if f.size() > 1 and f.get(0) == tag
+                v := str.tonumber(f.get(1))
+                break
+    v
+
+parseAsof(string data) =>
+    int ts = na
+    if data != ""
+        for part in str.split(data, "|")
+            if str.startswith(part, "asof=") and str.length(part) >= 21
+                string s = str.substring(part, 5)
+                int y = int(str.tonumber(str.substring(s, 0, 4)))
+                int mo = int(str.tonumber(str.substring(s, 5, 7)))
+                int d = int(str.tonumber(str.substring(s, 8, 10)))
+                int h = int(str.tonumber(str.substring(s, 11, 13)))
+                int mi = int(str.tonumber(str.substring(s, 14, 16)))
+                ts := timestamp("America/New_York", y, mo, d, h, mi)
+                break
+    ts
+
+var float cwIdx = parseLevel(GDATA, "CW")
+var float pwIdx = parseLevel(GDATA, "PW")
+var float flipIdx = parseLevel(GDATA, "FLIP")
+var int asofTs = parseAsof(GDATA)
+bool gexActive = iShowGex and hasFp and not na(asofTs) and time >= asofTs - 15 * 3600 * 1000
+
+toChart(float x) =>
+    isRef or na(ratio) or na(x) ? x : x * ratio
+
+float tol = iTolTicks * syminfo.mintick
+
+// 1 = held as support, 2 = broke above, -1 = rejected as resistance, -2 = broke below, 0 = nothing clear
+reaction(float lvl) =>
+    int r = 0
+    if not na(lvl) and high >= lvl - tol and low <= lvl + tol and not na(bDelta)
+        if open <= lvl
+            r := close < lvl and bDelta < 0 ? -1 : close > lvl and bDelta > 0 ? 2 : 0
+        else
+            r := close > lvl and bDelta > 0 ? 1 : close < lvl and bDelta < 0 ? -2 : 0
+    r
+
+gexLabel(int r, string name, float lvl) =>
+    string verdict = r == -1 ? "rejected" : r == 2 ? "broken up" : r == 1 ? "held" : "broken down"
+    string why = r == -1 ? "Price tested from below and closed back under it with net selling: sellers defended the level." : r == 2 ? "Price closed above it with net buying: buyers accepted higher prices, the level may flip to support." : r == 1 ? "Price tested from above and closed back over it with net buying: buyers defended the level." : "Price closed below it with net selling: sellers accepted lower prices, the level may flip to resistance."
+    bool up = r > 0
+    label.new(bar_index, up ? low : high, name + " " + verdict + "\nΔ " + str.tostring(bDelta, format.volume), color = color.new(up ? iPosCol : iNegCol, 15), textcolor = iTextCol, style = up ? label.style_label_up : label.style_label_down, size = size.tiny, tooltip = name + " " + str.tostring(lvl, format.mintick) + ": " + why + " Bar delta " + str.tostring(bDelta, format.volume) + ".", force_overlay = true)
+
+var int cdCW = -100000
+var int cdPW = -100000
+var int cdFL = -100000
+if gexActive
+    float cwPx = toChart(cwIdx)
+    float pwPx = toChart(pwIdx)
+    float flPx = toChart(flipIdx)
+    int rCW = reaction(cwPx)
+    int rPW = reaction(pwPx)
+    int rFL = reaction(flPx)
+    if rCW != 0 and bar_index - cdCW >= iCooldown
+        cdCW := bar_index
+        gexLabel(rCW, "Call Wall", cwPx)
+    if rPW != 0 and bar_index - cdPW >= iCooldown
+        cdPW := bar_index
+        gexLabel(rPW, "Put Wall", pwPx)
+    if rFL != 0 and bar_index - cdFL >= iCooldown
+        cdFL := bar_index
+        gexLabel(rFL, "Gamma Flip", flPx)
+
+// ───── ALERTS ─────
+alertcondition(absBull, "Bullish absorption", "Order Flow: bullish absorption on {{ticker}}")
+alertcondition(absBear, "Bearish absorption", "Order Flow: bearish absorption on {{ticker}}")
+alertcondition(bullDiv, "Bullish delta divergence", "Order Flow: bullish delta divergence on {{ticker}}")
+alertcondition(bearDiv, "Bearish delta divergence", "Order Flow: bearish delta divergence on {{ticker}}")

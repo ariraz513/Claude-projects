@@ -7,7 +7,7 @@ indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_coun
 
 // ───── DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
 string DATA_NDX = ""
-string DATA_QQQ = "asof=2026-11-29 08:58 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.58,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
+string DATA_QQQ = "asof=2026-11-29 05:28 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.53,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
 
 // ───── INPUTS ─────
 string G_DATA = "Data"

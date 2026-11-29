@@ -8,10 +8,15 @@
   On NQ/MNQ it converts index strikes to futures prices using the live NQ/NDX ratio.
   You can change every color in the indicator settings.
 - TradingView script ID: `USER;f48be75451dd4d4eaf6b4f4b06b957d4`
+- `order_flow.pine`: "Order Flow Suite" (`USER;4a9f980b479747b599434b31129a9484`). Uses TradingView footprint data
+  (`request.footprint`, Premium plan) for bar delta / cumulative delta (pane), per-candle volume and delta
+  profiles, session volume profile (POC/VAH/VAL), stacked imbalance zones, absorption, delta divergence,
+  and order-flow reactions at the GEX call wall / put wall / flip. Gets the same DATA_* lines as the GEX script.
 
 ## Daily push
-1. `python3 gex/gex_levels.py NDX` (needs network access to `cdn-api.cboe.com`)
-2. Push the updated `gex/gex_levels.pine` to the script ID above with the TradingView MCP
-   `update-pine-script` tool.
+1. QQQ (cloud): `ALPACA_KEY_ID=... python3 gex/gex_levels.py QQQ --source alpaca` (Alpaca secret is injected by the proxy).
+   NDX: `python3 gex/gex_levels.py NDX` (CBOE blocks cloud IPs; run it from a home connection).
+2. Push both updated `.pine` files to their script IDs with the TradingView MCP `update-pine-script` tool.
+   The scheduled task "Daily NQ GEX levels push" does this every weekday at 8:43 ET.
 
 Test offline: `python3 tests/make_mock_chain.py mock.json && python3 gex_levels.py NDX --file mock.json --no-pine`

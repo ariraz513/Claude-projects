@@ -1,8 +1,8 @@
 {
   "underlying": "QQQ",
   "spot": 650.8,
-  "asof": "2026-11-29 08:58 (OI 2026-11-25)",
-  "generated": "2026-11-29 08:58",
+  "asof": "2026-11-29 05:28 (OI 2026-11-25)",
+  "generated": "2026-11-29 05:28",
   "net_gex_bn": -0.868,
   "call_wall": {
     "strike": 680.0,
@@ -58,7 +58,7 @@
   ],
   "flips": [
     {
-      "level": 657.58,
+      "level": 657.53,
       "lo": 657.31,
       "hi": 657.96,
       "positive_above": true

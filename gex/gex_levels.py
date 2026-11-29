@@ -27,7 +27,17 @@ from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PINE_FILE = HERE / "gex_levels.pine"
+PINE_FILES = [HERE / "gex_levels.pine", HERE / "order_flow.pine"]
+try:
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+except Exception:  # no tz database
+    ET = None
+
+
+def now_et():
+    """Naive datetime in New York time (expiries and the Pine side both use ET)."""
+    return dt.datetime.now(ET).replace(tzinfo=None) if ET else dt.datetime.utcnow() - dt.timedelta(hours=5)
 
 # underlying -> CBOE feed symbol (indices are prefixed with "_")
 CBOE_SYMBOL = {"NDX": "_NDX", "SPX": "_SPX", "QQQ": "QQQ", "SPY": "SPY", "RUT": "_RUT"}
@@ -65,7 +75,7 @@ def _alpaca_get(url, params):
 def fetch_alpaca_chain(underlying, max_dte=90, range_pct=0.12):
     """Build a CBOE-shaped chain from Alpaca: open interest from the contracts
     endpoint, gamma + IV from the (free, indicative) options snapshots."""
-    now = dt.date.today()
+    now = now_et().date()
     snap = next(_alpaca_get(f"https://data.alpaca.markets/v2/stocks/{underlying}/snapshot", {"feed": "iex"}))
     spot = float((snap.get("latestTrade") or {}).get("p") or snap["dailyBar"]["c"])
     window = {
@@ -89,7 +99,7 @@ def fetch_alpaca_chain(underlying, max_dte=90, range_pct=0.12):
             if sym in oi and g.get("gamma") is not None:
                 options.append({"option": sym, "open_interest": oi[sym],
                                 "gamma": g["gamma"], "iv": s.get("impliedVolatility") or 0})
-    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M") + (f" (OI {oi_date})" if oi_date else "")
+    stamp = now_et().strftime("%Y-%m-%d %H:%M") + (f" (OI {oi_date})" if oi_date else "")
     return {"timestamp": stamp, "data": {"current_price": spot, "options": options}}
 
 
@@ -155,7 +165,7 @@ def flip_zones(profile):
 
 
 def compute(underlying, chain, now=None, max_dte=90, range_pct=0.08, nodes=5, steps=160):
-    now = now or dt.datetime.now()
+    now = now or now_et()
     spot, contracts = parse_contracts(chain, now, max_dte)
     if not contracts:
         raise SystemExit("no usable contracts in chain")
@@ -195,12 +205,13 @@ def to_pine_string(lv):
     return "|".join(parts)
 
 
-def update_pine(underlying, data_string, pine_file=PINE_FILE):
-    src = pine_file.read_text()
+def update_pine(underlying, data_string, pine_files=PINE_FILES):
     pattern = re.compile(rf'^(string DATA_{underlying} = )".*"$', re.M)
-    if not pattern.search(src):
-        raise SystemExit(f"DATA_{underlying} line not found in {pine_file}")
-    pine_file.write_text(pattern.sub(lambda m: m.group(1) + json.dumps(data_string), src))
+    for pine_file in pine_files:
+        src = pine_file.read_text()
+        if not pattern.search(src):
+            raise SystemExit(f"DATA_{underlying} line not found in {pine_file}")
+        pine_file.write_text(pattern.sub(lambda m: m.group(1) + json.dumps(data_string), src))
 
 
 def main():
@@ -212,7 +223,7 @@ def main():
     ap.add_argument("--max-dte", type=int, default=90)
     ap.add_argument("--range", type=float, default=0.08, help="strike/profile range around spot (fraction)")
     ap.add_argument("--nodes", type=int, default=5)
-    ap.add_argument("--no-pine", action="store_true", help="don't rewrite gex_levels.pine")
+    ap.add_argument("--no-pine", action="store_true", help="don't rewrite the .pine files")
     a = ap.parse_args()
 
     u = a.underlying.upper()

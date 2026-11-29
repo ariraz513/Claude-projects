@@ -3,7 +3,7 @@
 // Pane: bar delta / cumulative delta. On the candles: delta under each candle,
 // session volume profile (POC/VAH/VAL), stacked imbalance zones, absorption, delta divergence,
 // and order-flow reactions at the GEX levels pushed by gex/gex_levels.py.
-indicator("Order Flow Suite", shorttitle = "OF", overlay = false, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+indicator("Order Flow Suite", shorttitle = "OF", overlay = false, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_bars_back = 5000)
 
 // ───── GEX DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
 string DATA_NDX = ""

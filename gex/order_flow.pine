@@ -125,6 +125,7 @@ if not na(bDelta) and iShowDeltaNums and bar_index > last_bar_index - iDeltaBars
 // ───── STACKED IMBALANCES ─────
 type Zone
     box b
+    label lb
     float top
     float bot
     bool bull
@@ -132,6 +133,10 @@ type Zone
     bool live
 
 var array<Zone> zones = array.new<Zone>()
+
+zoneTip(bool bull, int count, float bot, float top) =>
+    string rng = str.tostring(bot, format.mintick) + " - " + str.tostring(top, format.mintick)
+    bull ? "Buy imbalance zone " + rng + " (" + str.tostring(count) + " prices in a row): aggressive buyers lifted the offer at least " + str.tostring(iImbPct) + "% harder than sellers hit the bid, level after level. Often acts as support when price comes back. Removed once a candle closes below it." : "Sell imbalance zone " + rng + " (" + str.tostring(count) + " prices in a row): aggressive sellers hit the bid at least " + str.tostring(iImbPct) + "% harder than buyers lifted the offer, level after level. Often acts as resistance when price comes back. Removed once a candle closes above it."
 
 addZone(float bot, float top, bool bull, int count) =>
     // merge into an overlapping live zone on the same side instead of stacking boxes
@@ -142,14 +147,19 @@ addZone(float bot, float top, bool bull, int count) =>
             z.bot := math.min(z.bot, bot)
             z.b.set_top(z.top)
             z.b.set_bottom(z.bot)
+            z.lb.set_y(z.top)
+            z.lb.set_tooltip(zoneTip(z.bull, count, z.bot, z.top))
             merged := true
     if not merged
         color c = bull ? iPosCol : iNegCol
         string txt = iZoneText ? (bull ? "Buy" : "Sell") + " imb x" + str.tostring(count) : ""
         box b = box.new(time, top, time + barMs, bot, border_color = color.new(c, 55), bgcolor = color.new(c, iZoneTransp), xloc = xloc.bar_time, text = txt, text_size = size.tiny, text_color = c, text_halign = text.align_right, force_overlay = true)
-        zones.push(Zone.new(b, top, bot, bull, bar_index, true))
+        label lb = label.new(time, top, bull ? "▲ imb" : "▼ imb", xloc = xloc.bar_time, style = label.style_label_lower_left, color = color.new(c, 100), textcolor = c, size = size.tiny, tooltip = zoneTip(bull, count, bot, top), force_overlay = true)
+        zones.push(Zone.new(b, lb, top, bot, bull, bar_index, true))
         if zones.size() > iMaxZones
-            zones.shift().b.delete()
+            Zone old = zones.shift()
+            old.b.delete()
+            old.lb.delete()
 
 if hasFp and iShowStacked
     // extend live zones; once price closes through a zone it is removed (or frozen if kept)
@@ -161,6 +171,7 @@ if hasFp and iShowStacked
                     z.live := false
                     if not iKeepBroken
                         z.b.delete()
+                        z.lb.delete()
                         zones.remove(i)
                 else if iExtendZones
                     z.b.set_right(time + barMs)
@@ -200,8 +211,11 @@ bool absSetup = iShowAbs and not na(bDelta) and bVol > avgVol * iAbsVolMult and 
 float midBar = (high + low) / 2
 bool absBull = absSetup and bDelta < 0 and close >= midBar
 bool absBear = absSetup and bDelta > 0 and close <= midBar
-plotshape(absBull, "Bullish absorption (sellers absorbed)", shape.diamond, location.belowbar, iAbsBullCol, size = size.tiny, text = "Abs", textcolor = iAbsBullCol, force_overlay = true)
-plotshape(absBear, "Bearish absorption (buyers absorbed)", shape.diamond, location.abovebar, iAbsBearCol, size = size.tiny, text = "Abs", textcolor = iAbsBearCol, force_overlay = true)
+string absStats = "Volume " + str.tostring(bVol, format.volume) + " (" + str.tostring(bVol / avgVol, "#.#") + "x average), range " + str.tostring(high - low, format.mintick) + " (" + str.tostring((high - low) / atr, "#.##") + "x ATR), delta " + str.tostring(bDelta, format.volume) + (estMode ? " (estimated)" : "") + "."
+if absBull
+    label.new(bar_index, low - atr * 0.5, "◆ Abs", style = label.style_label_up, color = color.new(iAbsBullCol, 100), textcolor = iAbsBullCol, size = size.tiny, tooltip = "Bullish absorption: heavy volume and net selling, yet the candle held its range and closed in its upper half. Passive buyers soaked up the sellers - often comes before a bounce, especially at support, VAL, a put wall or a buy imbalance zone. Invalid if price breaks this candle's low (" + str.tostring(low, format.mintick) + ").\n\n" + absStats, force_overlay = true)
+if absBear
+    label.new(bar_index, high + atr * 0.5, "◆ Abs", style = label.style_label_down, color = color.new(iAbsBearCol, 100), textcolor = iAbsBearCol, size = size.tiny, tooltip = "Bearish absorption: heavy volume and net buying, yet the candle held its range and closed in its lower half. Passive sellers soaked up the buyers - often comes before a drop, especially at resistance, VAH, a call wall or a sell imbalance zone. Invalid if price breaks this candle's high (" + str.tostring(high, format.mintick) + ").\n\n" + absStats, force_overlay = true)
 
 // ───── DELTA DIVERGENCE ─────
 float ph = ta.pivothigh(high, iPivLb, iPivLb)
@@ -220,14 +234,16 @@ bool bearDiv = false
 bool bullDiv = false
 if not na(ph)
     bearDiv := not na(lastPh) and ph > lastPh and cvdPiv < lastPhCvd
+    if bearDiv and iShowDiv
+        label.new(bar_index - iPivLb, ph + atr * 0.4, "▼ Div", style = label.style_label_down, color = color.new(iNegCol, 100), textcolor = iNegCol, size = size.tiny, tooltip = "Bearish delta divergence: price made a higher swing high (" + str.tostring(ph, format.mintick) + " vs " + str.tostring(lastPh, format.mintick) + ") but cumulative delta made a lower high (" + str.tostring(cvdPiv, format.volume) + " vs " + str.tostring(lastPhCvd, format.volume) + "). Buyers were less aggressive on this push up, so momentum is fading. Watch for a rejection, especially at resistance or a call wall. Confirmed " + str.tostring(iPivLb) + " bars after the swing, so it prints late.", force_overlay = true)
     lastPh := ph
     lastPhCvd := cvdPiv
 if not na(pl)
     bullDiv := not na(lastPl) and pl < lastPl and cvdPiv > lastPlCvd
+    if bullDiv and iShowDiv
+        label.new(bar_index - iPivLb, pl - atr * 0.4, "▲ Div", style = label.style_label_up, color = color.new(iPosCol, 100), textcolor = iPosCol, size = size.tiny, tooltip = "Bullish delta divergence: price made a lower swing low (" + str.tostring(pl, format.mintick) + " vs " + str.tostring(lastPl, format.mintick) + ") but cumulative delta made a higher low (" + str.tostring(cvdPiv, format.volume) + " vs " + str.tostring(lastPlCvd, format.volume) + "). Sellers were less aggressive on this push down, so momentum is fading. Watch for a bounce, especially at support or a put wall. Confirmed " + str.tostring(iPivLb) + " bars after the swing, so it prints late.", force_overlay = true)
     lastPl := pl
     lastPlCvd := cvdPiv
-plotshape(iShowDiv and bearDiv, "Bearish delta divergence", shape.triangledown, location.abovebar, iNegCol, offset = -iPivLb, size = size.tiny, text = "Div", textcolor = iNegCol, force_overlay = true)
-plotshape(iShowDiv and bullDiv, "Bullish delta divergence", shape.triangleup, location.belowbar, iPosCol, offset = -iPivLb, size = size.tiny, text = "Div", textcolor = iPosCol, force_overlay = true)
 
 // ───── SESSION VOLUME PROFILE ─────
 var map<float, float> svpVol = map.new<float, float>()

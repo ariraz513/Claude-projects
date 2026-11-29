@@ -13,6 +13,7 @@ string DATA_QQQ = "asof=2026-11-29 05:28 (OI 2026-11-25)|spot=650.8|net=-0.868|C
 string G_FP = "Footprint"
 int iTicks = input.int(4, "Ticks per row", minval = 1, group = G_FP, tooltip = "NQ tick = 0.25, so 4 ticks = 1-point rows.")
 int iVaPct = input.int(70, "Value area %", minval = 1, maxval = 100, group = G_FP)
+string iFbTf = input.string("Auto", "Fallback intrabar timeframe", options = ["Auto", "5S", "15S", "1", "5"], group = "Footprint", tooltip = "Used when footprint data is unavailable (e.g. Bar Replay): delta is estimated from up/down volume of lower-timeframe bars. Auto = 15S on 1-minute charts, 1 minute up to 15-minute charts, 5 minutes above.")
 int iImbPct = input.int(300, "Imbalance %", minval = 100, group = G_FP, tooltip = "A row is imbalanced when one side trades at least this % of the opposite side (diagonal comparison).")
 
 string G_PANE = "Delta pane"
@@ -71,9 +72,20 @@ color iTextCol = input.color(color.white, "Label text", group = G_COL)
 // ───── FOOTPRINT ─────
 footprint fp = request.footprint(iTicks, iVaPct, iImbPct)
 bool hasFp = not na(fp)
-float bDelta = hasFp ? fp.delta() : na
+int tfSec = timeframe.in_seconds()
+string FB_TF = iFbTf != "Auto" ? iFbTf : tfSec <= 60 ? "15S" : tfSec <= 900 ? "1" : "5"
+[ltfO, ltfC, ltfV] = request.security_lower_tf(syminfo.tickerid, FB_TF, [open, close, volume], ignore_invalid_symbol = true)
+float estDelta = 0.0
+for i = 0 to ltfC.size() - 1
+    if ltfC.size() > 0
+        float c0 = ltfC.get(i)
+        float o0 = ltfO.get(i)
+        estDelta += c0 > o0 ? ltfV.get(i) : c0 < o0 ? -ltfV.get(i) : 0.0
+bool estMode = not hasFp and ltfC.size() > 0
+float bDelta = hasFp ? fp.delta() : estMode ? estDelta : na
 float bVol = hasFp ? fp.total_volume() : volume
 bool newSess = session.isfirstbar
+int barMs = tfSec * 1000
 
 sortedRows(footprint f) =>
     array<volume_row> rows = f.rows()
@@ -98,8 +110,8 @@ hline(0, "Zero", color.new(color.gray, 50), hline.style_dotted)
 
 // ───── DELTA UNDER CANDLES ─────
 var array<label> deltaLabels = array.new<label>()
-if hasFp and iShowDeltaNums and bar_index > last_bar_index - iDeltaBars
-    deltaLabels.push(label.new(bar_index, low, (bDelta > 0 ? "+" : "") + str.tostring(bDelta, "#"), yloc = yloc.belowbar, style = label.style_none, textcolor = bDelta >= 0 ? iPosCol : iNegCol, size = size.tiny, tooltip = "Bar delta: contracts bought at the ask minus sold at the bid. Volume " + str.tostring(bVol, "#"), force_overlay = true))
+if not na(bDelta) and iShowDeltaNums and bar_index > last_bar_index - iDeltaBars
+    deltaLabels.push(label.new(bar_index, low, (bDelta > 0 ? "+" : "") + str.tostring(bDelta, "#") + (estMode ? "~" : ""), yloc = yloc.belowbar, style = label.style_none, textcolor = bDelta >= 0 ? iPosCol : iNegCol, size = size.tiny, tooltip = (estMode ? "Estimated delta (no footprint data, e.g. Bar Replay): up-bar minus down-bar volume of " + FB_TF + " intrabars. Volume " : "Bar delta: contracts bought at the ask minus sold at the bid. Volume ") + str.tostring(bVol, "#"), force_overlay = true))
     if deltaLabels.size() > iDeltaBars
         deltaLabels.shift().delete()
 
@@ -127,7 +139,7 @@ addZone(float bot, float top, bool bull, int count) =>
     if not merged
         color c = bull ? iPosCol : iNegCol
         string txt = iZoneText ? (bull ? "Buy" : "Sell") + " imb x" + str.tostring(count) : ""
-        box b = box.new(bar_index, top, bar_index + 1, bot, border_color = color.new(c, 55), bgcolor = color.new(c, iZoneTransp), xloc = xloc.bar_index, text = txt, text_size = size.tiny, text_color = c, text_halign = text.align_right, force_overlay = true)
+        box b = box.new(time, top, time + barMs, bot, border_color = color.new(c, 55), bgcolor = color.new(c, iZoneTransp), xloc = xloc.bar_time, text = txt, text_size = size.tiny, text_color = c, text_halign = text.align_right, force_overlay = true)
         zones.push(Zone.new(b, top, bot, bull, bar_index, true))
         if zones.size() > iMaxZones
             zones.shift().b.delete()
@@ -144,7 +156,7 @@ if hasFp and iShowStacked
                         z.b.delete()
                         zones.remove(i)
                 else if iExtendZones
-                    z.b.set_right(bar_index + 1)
+                    z.b.set_right(time + barMs)
     array<volume_row> rows = sortedRows(fp)
     int buyRun = 0
     int sellRun = 0
@@ -177,7 +189,7 @@ if hasFp and iShowStacked
 // ───── ABSORPTION ─────
 float atr = ta.atr(14)
 float avgVol = ta.sma(bVol, iAbsLen)
-bool absSetup = iShowAbs and hasFp and bVol > avgVol * iAbsVolMult and (high - low) < atr * iAbsRange
+bool absSetup = iShowAbs and not na(bDelta) and bVol > avgVol * iAbsVolMult and (high - low) < atr * iAbsRange
 float midBar = (high + low) / 2
 bool absBull = absSetup and bDelta < 0 and close >= midBar
 bool absBear = absSetup and bDelta > 0 and close <= midBar
@@ -213,16 +225,24 @@ plotshape(iShowDiv and bullDiv, "Bullish delta divergence", shape.triangleup, lo
 // ───── SESSION VOLUME PROFILE ─────
 var map<float, float> svpVol = map.new<float, float>()
 var map<float, float> svpDelta = map.new<float, float>()
-var int sessStartBar = 0
+var int sessStartTime = time
 if newSess
     svpVol.clear()
     svpDelta.clear()
-    sessStartBar := bar_index
-if hasFp and iShowSVP
-    for r in fp.rows()
-        float k = math.round_to_mintick(r.down_price())
-        svpVol.put(k, nz(svpVol.get(k)) + r.total_volume())
-        svpDelta.put(k, nz(svpDelta.get(k)) + r.delta())
+    sessStartTime := time
+float rowSize = syminfo.mintick * iTicks
+if iShowSVP
+    if hasFp
+        for r in fp.rows()
+            float k = math.round_to_mintick(r.down_price())
+            svpVol.put(k, nz(svpVol.get(k)) + r.total_volume())
+            svpDelta.put(k, nz(svpDelta.get(k)) + r.delta())
+    else if estMode
+        for i = 0 to ltfC.size() - 1
+            float k = math.round_to_mintick(math.floor(ltfC.get(i) / rowSize) * rowSize)
+            float v0 = ltfV.get(i)
+            svpVol.put(k, nz(svpVol.get(k)) + v0)
+            svpDelta.put(k, nz(svpDelta.get(k)) + (ltfC.get(i) > ltfO.get(i) ? v0 : ltfC.get(i) < ltfO.get(i) ? -v0 : 0.0))
 
 var array<box> svpBoxes = array.new<box>()
 var array<line> svpLines = array.new<line>()
@@ -265,7 +285,7 @@ if barstate.islast and iShowSVP
             else
                 vaLo -= 1
                 acc += dnV
-        int x0 = iSvpAnchor == "Session start" ? sessStartBar : bar_index + iSvpOffset
+        int x0 = iSvpAnchor == "Session start" ? sessStartTime : time + iSvpOffset * barMs
         for i = 0 to nb - 1
             float v = bv.get(i)
             if v > 0
@@ -273,18 +293,18 @@ if barstate.islast and iShowSVP
                 bool inVa = i >= vaLo and i <= vaHi
                 color base = iSvpDeltaColor ? (bd.get(i) >= 0 ? iPosCol : iNegCol) : i == poc ? iPocCol : inVa ? iVaCol : iVolCol
                 color c = color.new(base, inVa or i == poc ? iSvpTransp : math.min(95, iSvpTransp + 20))
-                svpBoxes.push(box.new(x0, kMin + (i + 1) * binH, x0 + w, kMin + i * binH, border_color = c, border_width = 1, bgcolor = c, xloc = xloc.bar_index, force_overlay = true))
+                svpBoxes.push(box.new(x0, kMin + (i + 1) * binH, x0 + w * barMs, kMin + i * binH, border_color = c, border_width = 1, bgcolor = c, xloc = xloc.bar_time, force_overlay = true))
         if iShowSvpLines
             float pocPx = kMin + (poc + 0.5) * binH
             float vahPx = kMin + (vaHi + 1) * binH
             float valPx = kMin + vaLo * binH
-            int xr = bar_index + 2
-            svpLines.push(line.new(sessStartBar, pocPx, xr, pocPx, color = iPocCol, width = 2, force_overlay = true))
-            svpLines.push(line.new(sessStartBar, vahPx, xr, vahPx, color = iVaCol, style = line.style_dashed, force_overlay = true))
-            svpLines.push(line.new(sessStartBar, valPx, xr, valPx, color = iVaCol, style = line.style_dashed, force_overlay = true))
-            svpLabels.push(label.new(xr, pocPx, "Session POC " + str.tostring(pocPx, format.mintick), color = color.new(iPocCol, 20), textcolor = color.black, style = label.style_label_left, size = size.tiny, tooltip = "Point of control: the price with the most volume this session. Acts as a magnet; price often returns to it.", force_overlay = true))
-            svpLabels.push(label.new(xr, vahPx, "VAH " + str.tostring(vahPx, format.mintick), color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area high: top of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance above it is bullish.", force_overlay = true))
-            svpLabels.push(label.new(xr, valPx, "VAL " + str.tostring(valPx, format.mintick), color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area low: bottom of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance below it is bearish.", force_overlay = true))
+            int xr = time + 2 * barMs
+            svpLines.push(line.new(sessStartTime, pocPx, xr, pocPx, xloc.bar_time, color = iPocCol, width = 2, force_overlay = true))
+            svpLines.push(line.new(sessStartTime, vahPx, xr, vahPx, xloc.bar_time, color = iVaCol, style = line.style_dashed, force_overlay = true))
+            svpLines.push(line.new(sessStartTime, valPx, xr, valPx, xloc.bar_time, color = iVaCol, style = line.style_dashed, force_overlay = true))
+            svpLabels.push(label.new(xr, pocPx, "Session POC " + str.tostring(pocPx, format.mintick), xloc = xloc.bar_time, color = color.new(iPocCol, 20), textcolor = color.black, style = label.style_label_left, size = size.tiny, tooltip = "Point of control: the price with the most volume this session. Acts as a magnet; price often returns to it.", force_overlay = true))
+            svpLabels.push(label.new(xr, vahPx, "VAH " + str.tostring(vahPx, format.mintick), xloc = xloc.bar_time, color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area high: top of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance above it is bullish.", force_overlay = true))
+            svpLabels.push(label.new(xr, valPx, "VAL " + str.tostring(valPx, format.mintick), xloc = xloc.bar_time, color = color.new(iVaCol, 30), textcolor = iTextCol, style = label.style_label_left, size = size.tiny, tooltip = "Value area low: bottom of the range holding " + str.tostring(iVaPct) + "% of session volume. Acceptance below it is bearish.", force_overlay = true))
 
 // ───── ORDER FLOW AT GEX LEVELS ─────
 bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
@@ -326,7 +346,7 @@ var float cwIdx = parseLevel(GDATA, "CW")
 var float pwIdx = parseLevel(GDATA, "PW")
 var float flipIdx = parseLevel(GDATA, "FLIP")
 var int asofTs = parseAsof(GDATA)
-bool gexActive = iShowGex and hasFp and not na(asofTs) and time >= asofTs - 15 * 3600 * 1000
+bool gexActive = iShowGex and not na(bDelta) and not na(asofTs) and time >= asofTs - 15 * 3600 * 1000
 
 toChart(float x) =>
     isRef or na(ratio) or na(x) ? x : x * ratio

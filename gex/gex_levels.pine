@@ -1,13 +1,15 @@
 //@version=6
 // Naive GEX Levels: call/put walls, gamma flip zones and +/- GEX nodes.
 // Levels are computed off-chart from options chains (QQQ via Alpaca, NDX via CBOE)
-// by gex/gex_levels.py and pushed into the DATA_* strings below. Futures charts
-// (NQ, MNQ) get the levels converted to futures prices automatically.
-indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_count = 200, max_labels_count = 200, max_boxes_count = 50)
+// by gex/gex_levels.py and appended to the HIST_* history below every morning.
+// Futures charts (NQ, MNQ) get the levels converted to futures prices automatically.
+indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_count = 200, max_labels_count = 200, max_boxes_count = 50, max_bars_back = 5000)
 
 // ───── DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
-string DATA_NDX = ""
-string DATA_QQQ = "asof=2026-11-29 05:28 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.53,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
+// One entry per morning, stamped with the time it was calculated (ET). Every bar uses the
+// latest entry calculated before that bar opened, so history and Bar Replay never look ahead.
+var array<string> HIST_NDX = array.from("")
+var array<string> HIST_QQQ = array.from("asof=2026-11-29 09:42 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.59,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24")
 
 // ───── INPUTS ─────
 string G_DATA = "Data"
@@ -20,6 +22,7 @@ bool iShowWalls = input.bool(true, "Call / Put walls", group = G_LVL)
 bool iShowFlip = input.bool(true, "Gamma flip zones", group = G_LVL)
 bool iShowNodes = input.bool(true, "Other +/- GEX nodes", group = G_LVL)
 int iNodes = input.int(5, "Max nodes per side", minval = 0, maxval = 10, group = G_LVL)
+bool iShowPast = input.bool(true, "Past days' walls and flip (stepped lines)", group = G_LVL, tooltip = "Each day's call wall, put wall and flip as they were known at the time. Works when scrolling back and in Bar Replay.")
 
 string G_STY = "Style"
 color iPosCol = input.color(#22c55e, "Positive GEX", group = G_STY)
@@ -29,16 +32,16 @@ color iTextCol = input.color(color.white, "Label text", group = G_STY)
 int iWallW = input.int(3, "Wall line width", minval = 1, maxval = 6, group = G_STY)
 int iNodeW = input.int(1, "Node line width", minval = 1, maxval = 6, group = G_STY)
 int iFlipTransp = input.int(80, "Flip zone transparency", minval = 0, maxval = 100, group = G_STY)
-int iLookback = input.int(150, "Lines start N bars back", minval = 1, maxval = 5000, group = G_STY)
+int iLookback = input.int(150, "Lines start N bars back", minval = 1, maxval = 4000, group = G_STY)
 string iLabelMode = input.string("Explain", "Labels", options = ["Explain", "Short", "Price only", "Off"], group = G_STY, tooltip = "Hover any label for the full explanation.")
 string iLabelSize = input.string("small", "Label size", options = ["tiny", "small", "normal"], group = G_STY)
 bool iTable = input.bool(true, "Info table", group = G_STY)
 
 // ───── SYMBOL RESOLUTION ─────
+bool ndxHasData = HIST_NDX.get(0) != ""
 bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
-string UND = iUnderlying != "Auto" ? iUnderlying : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (DATA_NDX != "" ? "NDX" : "QQQ") : ""
+string UND = iUnderlying != "Auto" ? iUnderlying : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (ndxHasData ? "NDX" : "QQQ") : ""
 string REF = UND == "NDX" ? "NASDAQ:NDX" : UND == "QQQ" ? "NASDAQ:QQQ" : ""
-string DATA = UND == "NDX" ? DATA_NDX : UND == "QQQ" ? DATA_QQQ : ""
 bool isRef = REF == "" or syminfo.ticker == str.replace(REF, "NASDAQ:", "")
 
 // futures/index ratio, updated only on bars where the index actually printed
@@ -51,7 +54,60 @@ toChart(float x) =>
     switch iConvert
         "None" => x
         "Fixed offset" => x + iOffset
-        => isRef or na(ratio) ? x : x * ratio
+        => isRef or na(ratio) or na(x) ? x : x * ratio
+
+// ───── HISTORY ─────
+parseLevel(string data, string tag) =>
+    float v = na
+    if data != ""
+        for part in str.split(data, "|")
+            array<string> f = str.split(part, ",")
+            if f.size() > 1 and f.get(0) == tag
+                v := str.tonumber(f.get(1))
+                break
+    v
+
+parseAsof(string data) =>
+    int ts = na
+    if str.startswith(data, "asof=") and str.length(data) >= 21
+        string s = str.substring(data, 5)
+        int y = int(str.tonumber(str.substring(s, 0, 4)))
+        int mo = int(str.tonumber(str.substring(s, 5, 7)))
+        int d = int(str.tonumber(str.substring(s, 8, 10)))
+        int h = int(str.tonumber(str.substring(s, 11, 13)))
+        int mi = int(str.tonumber(str.substring(s, 14, 16)))
+        ts := timestamp("America/New_York", y, mo, d, h, mi)
+    ts
+
+var array<int> hT = array.new<int>()
+var array<string> hD = array.new<string>()
+if barstate.isfirst
+    array<string> src = UND == "NDX" ? HIST_NDX : UND == "QQQ" ? HIST_QQQ : array.new<string>()
+    for chunk in src
+        for e in str.split(chunk, "#")
+            int t = parseAsof(e)
+            if not na(t)
+                hT.push(t)
+                hD.push(e)
+
+var int hIdx = -1
+while hIdx + 1 < hT.size() and hT.get(hIdx + 1) <= time
+    hIdx += 1
+string DATA = hIdx >= 0 ? hD.get(hIdx) : ""
+
+var int lastIdx = -2
+var float cwI = na
+var float pwI = na
+var float flI = na
+if hIdx != lastIdx
+    lastIdx := hIdx
+    cwI := parseLevel(DATA, "CW")
+    pwI := parseLevel(DATA, "PW")
+    flI := parseLevel(DATA, "FLIP")
+
+plot(iShowPast and iShowWalls ? toChart(cwI) : na, "Call Wall (history)", color.new(iPosCol, 45), 1, plot.style_stepline)
+plot(iShowPast and iShowWalls ? toChart(pwI) : na, "Put Wall (history)", color.new(iNegCol, 45), 1, plot.style_stepline)
+plot(iShowPast and iShowFlip ? toChart(flI) : na, "Gamma Flip (history)", color.new(iFlipCol, 45), 1, plot.style_stepline)
 
 // ───── HELPERS ─────
 var array<line> gLines = array.new<line>()
@@ -106,7 +162,7 @@ drawFlip(float idx, float lo, float hi, bool posAbove) =>
     string longExpl = "Gamma Flip: total dealer gamma changes sign here. In +gamma territory dealers buy dips and sell rips, which dampens moves. In -gamma territory dealers hedge with the move (sell into drops, buy into rallies), which amplifies volatility."
     addLabel(y, iFlipCol, "Gamma Flip", "", shortExpl, "Gamma Flip zone | " + UND + " " + str.tostring(lo) + " - " + str.tostring(hi) + "\n\n" + longExpl)
 
-// ───── DRAW ─────
+// ───── DRAW (current levels, on the last bar) ─────
 if barstate.islast
     clearAll()
     string asof = ""
@@ -140,12 +196,12 @@ if barstate.islast
         gTable.clear(0, 0, 1, 5)
         gTable.cell(0, 0, "Naive GEX" + (UND != "" ? " · " + UND : ""), text_color = color.white, text_size = size.small)
         if DATA == ""
-            gTable.cell(1, 0, UND == "" ? "No GEX data for this symbol" : "Waiting for first data push", text_color = color.gray, text_size = size.small)
+            gTable.cell(1, 0, UND == "" ? "No GEX data for this symbol" : hT.size() == 0 ? "Waiting for first data push" : "No levels recorded before this date", text_color = color.gray, text_size = size.small)
         else
             bool posRegime = net >= 0
             gTable.cell(1, 0, posRegime ? "Positive gamma" : "Negative gamma", text_color = posRegime ? iPosCol : iNegCol, text_size = size.small)
             gTable.cell(0, 1, "Data as of", text_color = color.gray, text_size = size.small)
-            gTable.cell(1, 1, asof, text_color = color.white, text_size = size.small)
+            gTable.cell(1, 1, asof + " ET", text_color = color.white, text_size = size.small)
             gTable.cell(0, 2, UND + " spot", text_color = color.gray, text_size = size.small)
             gTable.cell(1, 2, str.tostring(spot), text_color = color.white, text_size = size.small)
             gTable.cell(0, 3, "Net GEX / 1%", text_color = color.gray, text_size = size.small)

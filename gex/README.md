@@ -20,3 +20,11 @@
    The scheduled task "Daily NQ GEX levels push" does this every weekday at 8:43 ET.
 
 Test offline: `python3 tests/make_mock_chain.py mock.json && python3 gex_levels.py NDX --file mock.json --no-pine`
+
+## History (for scrolling back and Bar Replay)
+Every run appends that morning's levels, stamped with the time they were calculated (ET), to the
+`HIST_<U>` line in both Pine files (one string per month). On each bar the indicators use the latest
+entry calculated before that bar opened, so past days and Bar Replay show what was known at the time
+(no lookahead). The live TradingView script is the source of truth: the daily job saves its source and
+passes it with `--history-from` so days are merged, never dropped. `levels/history_<U>.txt` is a local copy.
+Recording started 2026-11-29; there is no data before that.

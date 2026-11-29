@@ -6,8 +6,10 @@
 indicator("Order Flow Suite", shorttitle = "OF", overlay = false, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_bars_back = 5000)
 
 // ───── GEX DATA (auto-updated by gex_levels.py, do not edit by hand) ─────
-string DATA_NDX = ""
-string DATA_QQQ = "asof=2026-11-29 05:28 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.53,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24"
+// One entry per morning, stamped with the time it was calculated (ET); each bar uses the
+// latest entry calculated before it, so history and Bar Replay never look ahead.
+var array<string> HIST_NDX = array.from("")
+var array<string> HIST_QQQ = array.from("asof=2026-11-29 09:42 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.59,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24")
 
 // ───── INPUTS ─────
 string G_FP = "Footprint"
@@ -308,9 +310,8 @@ if barstate.islast and iShowSVP
 
 // ───── ORDER FLOW AT GEX LEVELS ─────
 bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
-string UND = iGexUnd != "Auto" ? iGexUnd : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (DATA_NDX != "" ? "NDX" : "QQQ") : ""
+string UND = iGexUnd != "Auto" ? iGexUnd : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (HIST_NDX.get(0) != "" ? "NDX" : "QQQ") : ""
 string REF = UND == "NDX" ? "NASDAQ:NDX" : UND == "QQQ" ? "NASDAQ:QQQ" : ""
-string GDATA = UND == "NDX" ? DATA_NDX : UND == "QQQ" ? DATA_QQQ : ""
 bool isRef = REF == "" or syminfo.ticker == str.replace(REF, "NASDAQ:", "")
 float refGap = request.security(REF == "" ? syminfo.tickerid : REF, timeframe.period, close, gaps = barmerge.gaps_on, ignore_invalid_symbol = true)
 var float ratio = na
@@ -342,11 +343,32 @@ parseAsof(string data) =>
                 break
     ts
 
-var float cwIdx = parseLevel(GDATA, "CW")
-var float pwIdx = parseLevel(GDATA, "PW")
-var float flipIdx = parseLevel(GDATA, "FLIP")
-var int asofTs = parseAsof(GDATA)
-bool gexActive = iShowGex and not na(bDelta) and not na(asofTs) and time >= asofTs - 15 * 3600 * 1000
+var array<int> hT = array.new<int>()
+var array<string> hD = array.new<string>()
+if barstate.isfirst
+    array<string> src = UND == "NDX" ? HIST_NDX : UND == "QQQ" ? HIST_QQQ : array.new<string>()
+    for chunk in src
+        for e in str.split(chunk, "#")
+            int t = parseAsof(e)
+            if not na(t)
+                hT.push(t)
+                hD.push(e)
+var int hIdx = -1
+while hIdx + 1 < hT.size() and hT.get(hIdx + 1) <= time
+    hIdx += 1
+var int lastIdx = -2
+var float cwIdx = na
+var float pwIdx = na
+var float flipIdx = na
+if hIdx != lastIdx
+    lastIdx := hIdx
+    string GDATA = hIdx >= 0 ? hD.get(hIdx) : ""
+    cwIdx := parseLevel(GDATA, "CW")
+    pwIdx := parseLevel(GDATA, "PW")
+    flipIdx := parseLevel(GDATA, "FLIP")
+// levels older than 4 days (missed updates) are not used for signals
+bool gexFresh = hIdx >= 0 ? time - hT.get(hIdx) < 4 * 86400000 : false
+bool gexActive = iShowGex and not na(bDelta) and gexFresh
 
 toChart(float x) =>
     isRef or na(ratio) or na(x) ? x : x * ratio

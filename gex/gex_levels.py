@@ -205,13 +205,55 @@ def to_pine_string(lv):
     return "|".join(parts)
 
 
-def update_pine(underlying, data_string, pine_files=PINE_FILES):
-    pattern = re.compile(rf'^(string DATA_{underlying} = )".*"$', re.M)
+HIST_RE = r'^var array<string> HIST_{u} = array\.from\((.*)\)$'
+
+
+def read_history(underlying, text):
+    """Entries ('asof=...|...') stored in a Pine file's HIST_<U> line, keyed by asof date."""
+    m = re.search(HIST_RE.format(u=underlying), text, re.M)
+    if not m:
+        return None
+    chunks = json.loads("[" + m.group(1) + "]")
+    out = {}
+    for chunk in chunks:
+        for e in chunk.split("#"):
+            if e.startswith("asof="):
+                out[e[5:15]] = e
+    return out
+
+
+def history_line(underlying, entries):
+    """One string per month keeps each literal well under Pine's string limits."""
+    months = {}
+    for day in sorted(entries):
+        months.setdefault(day[:7], []).append(entries[day])
+    chunks = ["#".join(v) for _, v in sorted(months.items())] or [""]
+    return f"var array<string> HIST_{underlying} = array.from(" + ", ".join(json.dumps(c) for c in chunks) + ")"
+
+
+def update_pine(underlying, data_string, pine_files=PINE_FILES, history_from=None):
+    """Merge history from every source (never drops a day), add today's entry
+    (one per date, latest run wins) and rewrite HIST_<U> in every Pine file."""
+    entries = {}
+    sources = [Path(history_from)] if history_from else []
+    for src in sources + list(pine_files):
+        h = read_history(underlying, src.read_text())
+        if h is None:
+            if src in sources:
+                raise SystemExit(f"HIST_{underlying} not found in {src}; refusing to overwrite history")
+            raise SystemExit(f"HIST_{underlying} line not found in {src}")
+        for day, e in h.items():
+            if day not in entries or e > entries[day]:
+                entries[day] = e
+    entries[data_string[5:15]] = data_string
+    line = history_line(underlying, entries)
+    pattern = re.compile(HIST_RE.format(u=underlying), re.M)
     for pine_file in pine_files:
-        src = pine_file.read_text()
-        if not pattern.search(src):
-            raise SystemExit(f"DATA_{underlying} line not found in {pine_file}")
-        pine_file.write_text(pattern.sub(lambda m: m.group(1) + json.dumps(data_string), src))
+        pine_file.write_text(pattern.sub(lambda m: line, pine_file.read_text()))
+    hist_dir = HERE / "levels"
+    hist_dir.mkdir(exist_ok=True)
+    (hist_dir / f"history_{underlying}.txt").write_text("\n".join(entries[d] for d in sorted(entries)) + "\n")
+    return len(entries)
 
 
 def main():
@@ -224,6 +266,7 @@ def main():
     ap.add_argument("--range", type=float, default=0.08, help="strike/profile range around spot (fraction)")
     ap.add_argument("--nodes", type=int, default=5)
     ap.add_argument("--no-pine", action="store_true", help="don't rewrite the .pine files")
+    ap.add_argument("--history-from", help="a Pine file (e.g. the live TradingView source) whose HIST_* history is merged in first")
     a = ap.parse_args()
 
     u = a.underlying.upper()
@@ -238,7 +281,8 @@ def main():
     (HERE / "levels").mkdir(exist_ok=True)
     (HERE / "levels" / f"{u}.json").write_text(json.dumps(lv, indent=2) + "\n")
     if not a.no_pine:
-        update_pine(u, s)
+        n = update_pine(u, s, history_from=a.history_from)
+        print(f"history: {n} day(s) of {u} levels", file=sys.stderr)
     print(json.dumps(lv, indent=2))
     print("\nPINE:", s, file=sys.stderr)
 

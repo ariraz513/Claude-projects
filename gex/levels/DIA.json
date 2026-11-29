@@ -1,0 +1,67 @@
+{
+  "underlying": "DIA",
+  "spot": 507.46,
+  "asof": "2026-11-29 09:55 (OI 2026-11-25)",
+  "generated": "2026-11-29 09:55",
+  "net_gex_bn": 0.026,
+  "call_wall": {
+    "strike": 516.0,
+    "gex_bn": 0.024
+  },
+  "put_wall": {
+    "strike": 490.0,
+    "gex_bn": -0.018
+  },
+  "pos_nodes": [
+    {
+      "strike": 518.0,
+      "gex_bn": 0.02
+    },
+    {
+      "strike": 530.0,
+      "gex_bn": 0.018
+    },
+    {
+      "strike": 505.0,
+      "gex_bn": 0.017
+    },
+    {
+      "strike": 540.0,
+      "gex_bn": 0.011
+    },
+    {
+      "strike": 535.0,
+      "gex_bn": 0.009
+    }
+  ],
+  "neg_nodes": [
+    {
+      "strike": 510.0,
+      "gex_bn": -0.015
+    },
+    {
+      "strike": 495.0,
+      "gex_bn": -0.015
+    },
+    {
+      "strike": 514.0,
+      "gex_bn": -0.006
+    },
+    {
+      "strike": 500.0,
+      "gex_bn": -0.005
+    },
+    {
+      "strike": 485.0,
+      "gex_bn": -0.005
+    }
+  ],
+  "flips": [
+    {
+      "level": 506.17,
+      "lo": 505.94,
+      "hi": 506.45,
+      "positive_above": true
+    }
+  ]
+}

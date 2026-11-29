@@ -258,8 +258,8 @@ def update_pine(underlying, data_string, pine_files=PINE_FILES, history_from=Non
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("underlying", nargs="?", default="NDX")
-    ap.add_argument("--file", help="read chain JSON from a file instead of fetching")
+    ap.add_argument("underlyings", nargs="*", default=["NDX"], help="one or more, e.g. QQQ SPY IWM DIA GLD")
+    ap.add_argument("--file", help="read chain JSON from a file instead of fetching (single underlying)")
     ap.add_argument("--source", choices=["cboe", "alpaca"], default="cboe",
                     help="cboe (free, blocked from cloud IPs) or alpaca (needs ALPACA_KEY_ID)")
     ap.add_argument("--max-dte", type=int, default=90)
@@ -269,22 +269,30 @@ def main():
     ap.add_argument("--history-from", help="a Pine file (e.g. the live TradingView source) whose HIST_* history is merged in first")
     a = ap.parse_args()
 
-    u = a.underlying.upper()
-    if a.file:
-        chain = json.loads(Path(a.file).read_text())
-    elif a.source == "alpaca":
-        chain = fetch_alpaca_chain(u, max_dte=a.max_dte, range_pct=a.range * 1.5)
-    else:
-        chain = fetch_chain(u)
-    lv = compute(u, chain, max_dte=a.max_dte, range_pct=a.range, nodes=a.nodes)
-    s = to_pine_string(lv)
-    (HERE / "levels").mkdir(exist_ok=True)
-    (HERE / "levels" / f"{u}.json").write_text(json.dumps(lv, indent=2) + "\n")
-    if not a.no_pine:
-        n = update_pine(u, s, history_from=a.history_from)
-        print(f"history: {n} day(s) of {u} levels", file=sys.stderr)
-    print(json.dumps(lv, indent=2))
-    print("\nPINE:", s, file=sys.stderr)
+    failed = []
+    for u in [x.upper() for x in a.underlyings]:
+        try:
+            if a.file:
+                chain = json.loads(Path(a.file).read_text())
+            elif a.source == "alpaca":
+                chain = fetch_alpaca_chain(u, max_dte=a.max_dte, range_pct=a.range * 1.5)
+            else:
+                chain = fetch_chain(u)
+            lv = compute(u, chain, max_dte=a.max_dte, range_pct=a.range, nodes=a.nodes)
+        except Exception as e:  # one bad underlying must not block the others
+            print(f"{u}: FAILED {type(e).__name__}: {e}", file=sys.stderr)
+            failed.append(u)
+            continue
+        s = to_pine_string(lv)
+        (HERE / "levels").mkdir(exist_ok=True)
+        (HERE / "levels" / f"{u}.json").write_text(json.dumps(lv, indent=2) + "\n")
+        n = None if a.no_pine else update_pine(u, s, history_from=a.history_from)
+        cw = lv["call_wall"]["strike"] if lv["call_wall"] else None
+        pw = lv["put_wall"]["strike"] if lv["put_wall"] else None
+        fl = lv["flips"][0]["level"] if lv["flips"] else None
+        print(f"{u}: spot {lv['spot']} net {lv['net_gex_bn']}B CW {cw} PW {pw} flip {fl} | history {n} day(s)")
+    if failed:
+        sys.exit(f"failed: {' '.join(failed)}")
 
 
 if __name__ == "__main__":

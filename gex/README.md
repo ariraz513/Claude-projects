@@ -1,4 +1,4 @@
-# Naive GEX Levels (NQ / NDX)
+# Naive GEX Levels (NQ, ES, RTY, YM, GC)
 
 - `gex_levels.py`: pulls CBOE's free delayed NDX options chain and computes naive GEX
   (dealers long calls / short puts). It writes `levels/NDX.json` and rewrites the
@@ -28,3 +28,14 @@ entry calculated before that bar opened, so past days and Bar Replay show what w
 (no lookahead). The live TradingView script is the source of truth: the daily job saves its source and
 passes it with `--history-from` so days are merged, never dropped. `levels/history_<U>.txt` is a local copy.
 Recording started 2026-11-29; there is no data before that.
+
+## Instruments
+| Chart | Levels from | Conversion |
+|---|---|---|
+| NQ / MNQ | NDX if recorded, else QQQ | NQ / QQQ ratio |
+| ES / MES | SPX if recorded, else SPY | ES / SPY ratio |
+| RTY / M2K | IWM | RTY / IWM ratio |
+| YM / MYM | DIA | YM / DIA ratio |
+| GC / MGC | GLD | GC / GLD ratio |
+ETF/index charts (QQQ, SPY, IWM, DIA, GLD, NDX, SPX) show their own levels. Daily run:
+`ALPACA_KEY_ID=... python3 gex/gex_levels.py QQQ SPY IWM DIA GLD --source alpaca --history-from <live source>`

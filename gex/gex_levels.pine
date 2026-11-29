@@ -9,11 +9,16 @@ indicator("Naive GEX Levels", shorttitle = "GEX", overlay = true, max_lines_coun
 // One entry per morning, stamped with the time it was calculated (ET). Every bar uses the
 // latest entry calculated before that bar opened, so history and Bar Replay never look ahead.
 var array<string> HIST_NDX = array.from("")
-var array<string> HIST_QQQ = array.from("asof=2026-11-29 09:42 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.59,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24")
+var array<string> HIST_QQQ = array.from("asof=2026-11-29 09:55 (OI 2026-11-25)|spot=650.8|net=-0.868|CW,680,0.231|PW,640,-0.293|FLIP,657.59,657.31,657.96,up|POS,700,0.198|POS,670,0.153|POS,690,0.107|POS,655,0.068|POS,695,0.062|NEG,630,-0.287|NEG,600,-0.284|NEG,610,-0.253|NEG,635,-0.253|NEG,620,-0.24")
+var array<string> HIST_SPX = array.from("")
+var array<string> HIST_SPY = array.from("asof=2026-11-29 09:55 (OI 2026-11-25)|spot=728.35|net=-2.748|CW,750,0.393|PW,700,-0.652|FLIP,736.7,736.36,737.09,up|POS,775,0.362|POS,740,0.226|POS,770,0.156|POS,780,0.146|POS,760,0.131|NEG,685,-0.427|NEG,710,-0.351|NEG,695,-0.311|NEG,690,-0.306|NEG,680,-0.293")
+var array<string> HIST_IWM = array.from("asof=2026-11-29 09:55 (OI 2026-11-25)|spot=273.85|net=-1.191|CW,285,0.052|PW,260,-0.206|FLIP,287.98,287.82,288.09,up|POS,276,0.04|POS,274,0.038|POS,280,0.037|POS,295,0.031|POS,277,0.03|NEG,270,-0.152|NEG,255,-0.139|NEG,265,-0.099|NEG,275,-0.092|NEG,267,-0.06")
+var array<string> HIST_DIA = array.from("asof=2026-11-29 09:55 (OI 2026-11-25)|spot=507.46|net=0.026|CW,516,0.024|PW,490,-0.018|FLIP,506.17,505.94,506.45,up|POS,518,0.02|POS,530,0.018|POS,505,0.017|POS,540,0.011|POS,535,0.009|NEG,510,-0.015|NEG,495,-0.015|NEG,514,-0.006|NEG,500,-0.005|NEG,485,-0.005")
+var array<string> HIST_GLD = array.from("asof=2026-11-29 09:55 (OI 2026-11-25)|spot=333.85|net=-0.256|CW,353,0.019|PW,335,-0.085|POS,336,0.015|POS,339,0.01|POS,343,0.008|POS,338,0.007|POS,337,0.005|NEG,330,-0.063|NEG,320,-0.04|NEG,355,-0.034|NEG,350,-0.031|NEG,310,-0.02")
 
 // ───── INPUTS ─────
 string G_DATA = "Data"
-string iUnderlying = input.string("Auto", "Underlying", options = ["Auto", "NDX", "QQQ"], group = G_DATA, tooltip = "Auto: NQ/MNQ charts use NDX levels when available, otherwise QQQ levels. NDX and QQQ charts use their own.")
+string iUnderlying = input.string("Auto", "Underlying", options = ["Auto", "NDX", "QQQ", "SPX", "SPY", "IWM", "DIA", "GLD"], group = G_DATA, tooltip = "Auto: NQ/MNQ use NDX (else QQQ), ES/MES use SPX (else SPY), RTY/M2K use IWM, YM/MYM use DIA, GC/MGC use GLD. ETF and index charts use their own levels.")
 string iConvert = input.string("Auto ratio", "Index → chart price", options = ["Auto ratio", "Fixed offset", "None"], group = G_DATA, tooltip = "Auto ratio: scales index levels by the live futures/index ratio (frozen at the last regular-session bar overnight). Fixed offset: adds the points below. None: plot raw index strikes.")
 float iOffset = input.float(0.0, "Fixed offset (points)", group = G_DATA)
 
@@ -38,11 +43,20 @@ string iLabelSize = input.string("small", "Label size", options = ["tiny", "smal
 bool iTable = input.bool(true, "Info table", group = G_STY)
 
 // ───── SYMBOL RESOLUTION ─────
-bool ndxHasData = HIST_NDX.get(0) != ""
-bool isNqChart = syminfo.root == "NQ" or syminfo.root == "MNQ"
-string UND = iUnderlying != "Auto" ? iUnderlying : syminfo.ticker == "NDX" ? "NDX" : syminfo.ticker == "QQQ" ? "QQQ" : isNqChart ? (ndxHasData ? "NDX" : "QQQ") : ""
-string REF = UND == "NDX" ? "NASDAQ:NDX" : UND == "QQQ" ? "NASDAQ:QQQ" : ""
-bool isRef = REF == "" or syminfo.ticker == str.replace(REF, "NASDAQ:", "")
+string _T = syminfo.ticker
+string _R = syminfo.root
+string AUTO_U = _T == "NDX" or _T == "QQQ" or _T == "SPX" or _T == "SPY" or _T == "IWM" or _T == "DIA" or _T == "GLD" ? _T : _R == "NQ" or _R == "MNQ" ? (HIST_NDX.get(0) != "" ? "NDX" : "QQQ") : _R == "ES" or _R == "MES" ? (HIST_SPX.get(0) != "" ? "SPX" : "SPY") : _R == "RTY" or _R == "M2K" ? "IWM" : _R == "YM" or _R == "MYM" ? "DIA" : _R == "GC" or _R == "MGC" ? "GLD" : ""
+string UND = iUnderlying != "Auto" ? iUnderlying : AUTO_U
+string REF = switch UND
+    "NDX" => "NASDAQ:NDX"
+    "QQQ" => "NASDAQ:QQQ"
+    "SPX" => "SP:SPX"
+    "SPY" => "AMEX:SPY"
+    "IWM" => "AMEX:IWM"
+    "DIA" => "AMEX:DIA"
+    "GLD" => "AMEX:GLD"
+    => ""
+bool isRef = REF == "" or _T == str.split(REF, ":").get(1)
 
 // futures/index ratio, updated only on bars where the index actually printed
 float refGap = request.security(REF == "" ? syminfo.tickerid : REF, timeframe.period, close, gaps = barmerge.gaps_on, ignore_invalid_symbol = true)
@@ -82,7 +96,15 @@ parseAsof(string data) =>
 var array<int> hT = array.new<int>()
 var array<string> hD = array.new<string>()
 if barstate.isfirst
-    array<string> src = UND == "NDX" ? HIST_NDX : UND == "QQQ" ? HIST_QQQ : array.new<string>()
+    array<string> src = switch UND
+        "NDX" => HIST_NDX
+        "QQQ" => HIST_QQQ
+        "SPX" => HIST_SPX
+        "SPY" => HIST_SPY
+        "IWM" => HIST_IWM
+        "DIA" => HIST_DIA
+        "GLD" => HIST_GLD
+        => array.new<string>()
     for chunk in src
         for e in str.split(chunk, "#")
             int t = parseAsof(e)

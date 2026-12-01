@@ -3,6 +3,7 @@
 // TradingView's "Export chart data" CSV contains it (nothing is drawn on the chart except delta).
 // Columns: bar totals, then r00..r49 = rows upward from fp_base in steps of fp_row_size.
 // Each row value packs buy and sell volume: value = buy * 100000 + sell (empty = no trades).
+// Candles taller than 50 rows are recorded with merged rows (fp_row_merge = 2, 3, ...) so no volume is lost.
 // Unpack with footprint/unpack_export.py.
 indicator("Footprint Recorder", shorttitle = "FPR", overlay = false)
 int iTicks = input.int(4, "Ticks per row", minval = 1, tooltip = "NQ tick = 0.25, so 4 ticks = 1-point rows (50 rows = 50 points per candle).")
@@ -24,9 +25,10 @@ float fVah = na
 float fVal = na
 float fBase = na
 float fRows = na
-float fDropped = na
 float fBuyImb = na
 float fSellImb = na
+float fStep = na
+float fMerge = na
 array<float> packed = array.new<float>(NROWS, na)
 if has
     fVol := fp.total_volume()
@@ -38,22 +40,32 @@ if has
     fVal := fp.val().down_price()
     array<volume_row> rows = fp.rows()
     float lo = na
+    float hi = na
     for r in rows
         lo := na(lo) ? r.down_price() : math.min(lo, r.down_price())
+        hi := na(hi) ? r.down_price() : math.max(hi, r.down_price())
+    int span = int(math.round((hi - lo) / rowSize)) + 1
+    int k = math.max(1, int(math.ceil(span / NROWS)))
     fBase := lo
     fRows := rows.size()
-    int dropped = 0
+    fStep := rowSize * k
+    fMerge := k
+    array<float> bArr = array.new<float>(NROWS, 0.0)
+    array<float> sArr = array.new<float>(NROWS, 0.0)
+    array<bool> used = array.new<bool>(NROWS, false)
     int bi = 0
     int si = 0
     for r in rows
         int i = int(math.round((r.down_price() - lo) / rowSize))
-        if i >= 0 and i < NROWS
-            packed.set(i, r.buy_volume() * PACK + r.sell_volume())
-        else
-            dropped += 1
+        int j = math.min(NROWS - 1, int(math.floor(i / k)))
+        bArr.set(j, bArr.get(j) + r.buy_volume())
+        sArr.set(j, sArr.get(j) + r.sell_volume())
+        used.set(j, true)
         bi += r.has_buy_imbalance() ? 1 : 0
         si += r.has_sell_imbalance() ? 1 : 0
-    fDropped := dropped
+    for j = 0 to NROWS - 1
+        if used.get(j)
+            packed.set(j, bArr.get(j) * PACK + sArr.get(j))
     fBuyImb := bi
     fSellImb := si
 
@@ -66,11 +78,11 @@ plot(fPoc, "fp_poc", display = display_dw)
 plot(fVah, "fp_vah", display = display_dw)
 plot(fVal, "fp_val", display = display_dw)
 plot(fBase, "fp_base", display = display_dw)
-plot(has ? rowSize : na, "fp_row_size", display = display_dw)
+plot(fStep, "fp_row_size", display = display_dw)
 plot(fRows, "fp_rows", display = display_dw)
-plot(fDropped, "fp_rows_dropped", display = display_dw)
 plot(fBuyImb, "fp_buy_imb_rows", display = display_dw)
 plot(fSellImb, "fp_sell_imb_rows", display = display_dw)
+plot(fMerge, "fp_row_merge", display = display_dw)
 plot(packed.get(0), "r00", display = display_dw)
 plot(packed.get(1), "r01", display = display_dw)
 plot(packed.get(2), "r02", display = display_dw)

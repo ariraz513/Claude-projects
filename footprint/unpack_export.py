@@ -32,7 +32,7 @@ except Exception:  # no tz database: fall back to a fixed -5h offset
 PACK = 100000
 BAR_COLS = ["time_utc", "time_et", "open", "high", "low", "close", "volume", "buy", "sell", "delta",
             "poc", "vah", "val", "rows", "rows_dropped", "buy_imb_rows", "sell_imb_rows"]
-ROW_COLS = ["time_utc", "price", "row_size", "buy", "sell", "delta"]
+ROW_COLS = ["time_utc", "price", "row_size", "buy", "sell", "delta"]   # row_size > base size = merged rows (tall candle)
 SRC = {"volume": "fp_volume", "buy": "fp_buy", "sell": "fp_sell", "delta": "fp_delta", "poc": "fp_poc",
        "vah": "fp_vah", "val": "fp_val", "rows": "fp_rows", "rows_dropped": "fp_rows_dropped",
        "buy_imb_rows": "fp_buy_imb_rows", "sell_imb_rows": "fp_sell_imb_rows"}
@@ -76,6 +76,7 @@ def read_export(path):
                 continue
             g = lambda name: num(rec[idx[name]]) if name in idx and idx[name] < len(rec) else None
             base, step = g("fp_base"), g("fp_row_size")
+            merge = g("fp_row_merge") or 1.0
             if base is None or step is None:
                 continue                      # candle without footprint data
             t = parse_time(rec[idx["time"]])
@@ -92,7 +93,7 @@ def read_export(path):
                     continue
                 v = int(round(v))
                 buy, sell = divmod(v, PACK)
-                price = snap(base + int(h[1:]) * step, step)
+                price = snap(base + int(h[1:]) * step, step / merge)   # base sits on the unmerged row grid
                 rows.append((price, step, buy, sell, buy - sell))
             yield t, bar, rows
 

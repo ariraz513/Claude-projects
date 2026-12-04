@@ -1,0 +1,114 @@
+//@version=6
+// Short MzneV9W7Ffw: price taps a daily FVG, then on 1H the latest FVG inverts + structure breaks (CISD) -> enter,
+// stop above the tap high, target the sell-side (buy-side) liquidity. Run on the 1H chart.
+strategy("Daily FVG + 1H CISD", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
+
+riskPct = input.float(0.4, "Risk % of equity per trade", minval=0.05, step=0.05)
+minRR   = input.float(2.0, "Min R:R to the liquidity target (skip if less)", minval=1.0, step=0.5)
+liqLen  = input.int(48, "Liquidity target = lowest low / highest high of last N bars", minval=5)
+armBars = input.int(24, "Setup expires N bars after the last tap of the daily gap", minval=1)
+pivN    = input.int(2, "Swing = pivot with N bars each side", minval=1)
+
+// Latest unfilled daily FVGs from closed daily bars only (non-repainting). Removed once a daily close goes through.
+dfvg() =>
+    var float bT = na
+    var float bB = na
+    var float uT = na
+    var float uB = na
+    if high[1] < low[3]
+        bT := low[3]
+        bB := high[1]
+    if low[1] > high[3]
+        uT := low[1]
+        uB := high[3]
+    if close[1] > bT
+        bT := na
+        bB := na
+    if close[1] < uB
+        uT := na
+        uB := na
+    [bT, bB, uT, uB]
+[dBT, dBB, dUT, dUB] = request.security(syminfo.tickerid, "D", dfvg(), lookahead=barmerge.lookahead_on)
+
+// Chart-timeframe FVGs (for the inversion) and swings (for the structure break)
+var float bullBot = na
+var float bearTop = na
+if low > high[2]
+    bullBot := high[2]
+if high < low[2]
+    bearTop := low[2]
+ph = ta.pivothigh(high, pivN, pivN)
+pl = ta.pivotlow(low, pivN, pivN)
+var float lastPH = na
+var float lastPL = na
+if not na(ph)
+    lastPH := ph
+if not na(pl)
+    lastPL := pl
+liqLo = ta.lowest(low, liqLen)[1]
+liqHi = ta.highest(high, liqLen)[1]
+flat = strategy.position_size == 0
+
+qtyFor(risk) => risk > 0 ? math.floor(strategy.equity * riskPct / 100 / (risk * syminfo.pointvalue)) : 0
+
+// ── Short: tap into a daily bearish FVG ──
+var int sTap = na
+var float sHi = na
+var bool sInv = false
+var bool sBos = false
+if not na(dBT) and high >= dBB and low <= dBT and flat
+    if na(sTap)
+        sHi := high
+        sInv := false
+        sBos := false
+    sTap := bar_index
+    sHi := math.max(sHi, high)
+if not na(sTap) and (bar_index - sTap > armBars or na(dBT))
+    sTap := na
+if not na(sTap) and not na(bullBot) and close < bullBot
+    sInv := true
+    bullBot := na
+if not na(sTap) and not na(lastPL) and close < lastPL
+    sBos := true
+if not na(sTap) and sInv and sBos and flat
+    stop = sHi + syminfo.mintick
+    risk = stop - close
+    if close - liqLo >= minRR * risk and qtyFor(risk) > 0
+        strategy.entry("S", strategy.short, qty=qtyFor(risk))
+        strategy.exit("xS", "S", stop=stop, limit=liqLo)
+    sTap := na
+
+// ── Long: tap into a daily bullish FVG (mirror) ──
+var int lTap = na
+var float lLo = na
+var bool lInv = false
+var bool lBos = false
+if not na(dUB) and low <= dUT and high >= dUB and flat
+    if na(lTap)
+        lLo := low
+        lInv := false
+        lBos := false
+    lTap := bar_index
+    lLo := math.min(lLo, low)
+if not na(lTap) and (bar_index - lTap > armBars or na(dUB))
+    lTap := na
+if not na(lTap) and not na(bearTop) and close > bearTop
+    lInv := true
+    bearTop := na
+if not na(lTap) and not na(lastPH) and close > lastPH
+    lBos := true
+if not na(lTap) and lInv and lBos and flat
+    stop = lLo - syminfo.mintick
+    risk = close - stop
+    if liqHi - close >= minRR * risk and qtyFor(risk) > 0
+        strategy.entry("L", strategy.long, qty=qtyFor(risk))
+        strategy.exit("xL", "L", stop=stop, limit=liqHi)
+    lTap := na
+
+pBT = plot(dBT, "Daily bearish FVG top", color.new(color.red, 50), 1, plot.style_linebr)
+pBB = plot(dBB, "Daily bearish FVG bottom", color.new(color.red, 50), 1, plot.style_linebr)
+fill(pBT, pBB, color.new(color.red, 85))
+pUT = plot(dUT, "Daily bullish FVG top", color.new(color.green, 50), 1, plot.style_linebr)
+pUB = plot(dUB, "Daily bullish FVG bottom", color.new(color.green, 50), 1, plot.style_linebr)
+fill(pUT, pUB, color.new(color.green, 85))
+bgcolor(not na(sTap) ? color.new(color.red, 92) : not na(lTap) ? color.new(color.green, 92) : na, title="Setup armed")

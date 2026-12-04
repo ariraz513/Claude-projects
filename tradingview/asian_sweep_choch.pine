@@ -1,0 +1,77 @@
+//@version=6
+indicator("Asian Sweep + CHoCH (video setup)", overlay=true, max_lines_count=200, max_labels_count=200)
+
+tz = "America/New_York"
+rr = input.float(2.0, "Target R:R", minval=1.0, step=0.5)
+
+in1 = not na(time(timeframe.period, "1900-2000", tz)) // 1st Asian hour = range
+in2 = not na(time(timeframe.period, "2000-2100", tz)) // 2nd hour = sweep
+inX = not na(time(timeframe.period, "2030-2100", tz)) // execution window
+
+var float h1 = na
+var float l1 = na
+var float extH = na
+var float extL = na
+var bool sH = false
+var bool sL = false
+var bool doneS = false
+var bool doneL = false
+var float lastPL = na
+var float lastPH = na
+
+pl = ta.pivotlow(low, 3, 3)
+ph = ta.pivothigh(high, 3, 3)
+if not na(pl)
+    lastPL := pl // shortcut: last swing may predate the sweep; fine on 1m, tighten with pivot-after-sweep if noisy
+if not na(ph)
+    lastPH := ph
+
+if in1
+    if not in1[1]
+        h1 := high
+        l1 := low
+        sH := false
+        sL := false
+        doneS := false
+        doneL := false
+        extH := na
+        extL := na
+    else
+        h1 := math.max(h1, high)
+        l1 := math.min(l1, low)
+if in2 and not na(h1)
+    if high > h1
+        sH := true
+        extH := na(extH) ? high : math.max(extH, high)
+    if low < l1
+        sL := true
+        extL := na(extL) ? low : math.min(extL, low)
+
+// CHoCH/BOS against the sweep, only in 20:30-21:00
+shortSig = inX and sH and not doneS and close < lastPL
+longSig  = inX and sL and not doneL and close > lastPH
+
+draw(isShort) =>
+    ext = isShort ? extH : extL
+    e = (ext + close) / 2 // 50% retrace of the structure-break leg
+    r = math.abs(ext - e)
+    tp = isShort ? e - rr * r : e + rr * r
+    c = isShort ? color.red : color.green
+    line.new(bar_index, e, bar_index + 30, e, color=color.blue)
+    line.new(bar_index, ext, bar_index + 30, ext, color=color.red, style=line.style_dashed)
+    line.new(bar_index, tp, bar_index + 30, tp, color=color.green, style=line.style_dashed)
+    label.new(bar_index, isShort ? high : low, isShort ? "CHoCH SHORT" : "CHoCH LONG", color=c, textcolor=color.white, style=isShort ? label.style_label_down : label.style_label_up)
+
+if shortSig
+    doneS := true
+    draw(true)
+if longSig
+    doneL := true
+    draw(false)
+
+active = in1 or in2
+plot(active ? h1 : na, "Asian 1H high", color.orange, 2, plot.style_linebr)
+plot(active ? l1 : na, "Asian 1H low", color.orange, 2, plot.style_linebr)
+bgcolor(inX ? color.new(color.purple, 88) : na)
+alertcondition(shortSig, "Asian sweep CHoCH short", "Sweep of 1H high + CHoCH: short setup")
+alertcondition(longSig, "Asian sweep CHoCH long", "Sweep of 1H low + CHoCH: long setup")

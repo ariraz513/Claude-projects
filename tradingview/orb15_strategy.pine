@@ -1,0 +1,60 @@
+//@version=6
+strategy("ORB 15m + Confluence", overlay=true, initial_capital=50000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, process_orders_on_close=true)
+
+tz = "America/New_York"
+rr     = input.float(2.0, "Target R:R", minval=1.0, step=0.5)
+useHtf = input.bool(true, "Confluence: 60m trend (price vs EMA50)")
+useVwp = input.bool(true, "Confluence: VWAP side")
+useVol = input.bool(true, "Confluence: volume > 20-bar avg")
+useLiq = input.bool(true, "Confluence: HTF liquidity (PDH/PDL, 60m 24-bar H/L) leaves >= R:R room")
+useBody = input.bool(true, "Confirmation: strong breakout candle (body >= 50% of range, closes beyond range)")
+winSess = input.session("0945-1130", "Entry window (NY)")
+
+inOrb = not na(time(timeframe.period, "0930-0945", tz))
+inWin = not na(time(timeframe.period, winSess, tz))
+eod   = hour(time, tz) * 60 + minute(time, tz) >= 955 // flatten 15:55 NY
+
+var float orH = na
+var float orL = na
+var bool traded = false
+if inOrb
+    if not inOrb[1]
+        orH := high
+        orL := low
+        traded := false
+    else
+        orH := math.max(orH, high)
+        orL := math.min(orL, low)
+
+// non-repainting HTF data: last CLOSED 60m / daily bar
+[hC, hE, h24, l24] = request.security(syminfo.tickerid, "60", [close[1], ta.ema(close, 50)[1], ta.highest(high, 24)[1], ta.lowest(low, 24)[1]], lookahead=barmerge.lookahead_on)
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+vw = ta.vwap(hlc3)
+volOk = volume > ta.sma(volume, 20)
+body = math.abs(close - open) >= 0.5 * (high - low)
+
+// nearest HTF level above/below price (1e10 / -1e10 = none -> passes)
+nxtUp = math.min(h24 > close ? h24 : 1e10, pdh > close ? pdh : 1e10)
+nxtDn = math.max(l24 < close ? l24 : -1e10, pdl < close ? pdl : -1e10)
+
+ready = inWin and not traded and strategy.position_size == 0 and not na(orH)
+longRisk  = close - orL
+shortRisk = orH - close
+longOk  = ready and close > orH and close > open and (not useBody or body) and (not useHtf or hC > hE) and (not useVwp or close > vw) and (not useVol or volOk) and (not useLiq or nxtUp >= close + rr * longRisk)
+shortOk = ready and close < orL and close < open and (not useBody or body) and (not useHtf or hC < hE) and (not useVwp or close < vw) and (not useVol or volOk) and (not useLiq or nxtDn <= close - rr * shortRisk)
+
+if longOk
+    traded := true
+    strategy.entry("L", strategy.long)
+    strategy.exit("xL", "L", stop=orL, limit=close + rr * longRisk)
+if shortOk
+    traded := true
+    strategy.entry("S", strategy.short)
+    strategy.exit("xS", "S", stop=orH, limit=close - rr * shortRisk)
+if eod
+    strategy.close_all()
+
+active = inOrb or (inWin and not na(orH))
+plot(active ? orH : na, "ORB high", color.green, 2, plot.style_linebr)
+plot(active ? orL : na, "ORB low", color.red, 2, plot.style_linebr)
+bgcolor(inOrb ? color.new(color.blue, 85) : na)

@@ -1,5 +1,5 @@
 //@version=6
-strategy("3R Session Bot", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
+strategy("3R Session Bot", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1, max_bars_back=500)
 
 tz = "America/New_York"
 rr       = input.float(3.0, "Target R:R", minval=1.0, step=0.5)
@@ -25,6 +25,8 @@ eod   = hour(time, tz) * 60 + minute(time, tz) >= 955 and hour(time, tz) < 17
 var float orH = na
 var float orL = na
 var bool traded = false
+var float setupStop = na
+var float setupTgt = na
 if inOrb
     if not inOrb[1]
         orH := high
@@ -57,10 +59,532 @@ if goL and qtyFor(riskL) > 0
     traded := true
     strategy.entry("L", strategy.long, qty=qtyFor(riskL))
     strategy.exit("xL", "L", stop=stopL, limit=close + rr * riskL)
+    setupStop := stopL
+    setupTgt := close + rr * riskL
 if goS and qtyFor(riskS) > 0
     traded := true
     strategy.entry("S", strategy.short, qty=qtyFor(riskS))
     strategy.exit("xS", "S", stop=stopS, limit=close - rr * riskS)
+    setupStop := stopS
+    setupTgt := close - rr * riskS
+// ═════════ Magic 5 Trailing Stop engine (copied from the user's "Magic 5 Trailing Stop" + "!Magic 5 Trailing Stop 1") ═════════
+gM5 = "Magic 5 trailing stop"
+m5On      = input.bool(true, "Manage the stop with the Magic 5 trailing stop", group = gM5)
+m5KeepTgt = input.bool(false, "Keep the fixed R target while trailing", group = gM5)
+gL = "M5: HTF levels (12M → Monthly → Weekly → Daily)"
+keepN     = input.int(6, "Zones remembered per timeframe, per type", minval = 1, maxval = 30, group = gL)
+wickK     = input.float(1.0, "Big wick = wick > x * largest of the previous 5 wicks", minval = 0.5, group = gL)
+obLook    = input.int(10, "Order block = highest up / lowest down candle of last N bars", minval = 3, maxval = 60, group = gL)
+olKeepOld = input.bool(false, "Overlap: old rule (lower-TF level formed before the higher one still counts)", group = gL)
+olGapsOut = input.bool(false, "Overlap: NWOG / NDOG exempt (old rule)", group = gL)
+sameDel   = input.bool(true, "Delete a zone overlapped by a newer zone of the same type and timeframe", group = gL)
+fvgCore   = input.bool(true, "Same-type delete: FVGs sharing only a body gap don't overlap", group = gL)
+fvgBody   = input.bool(false, "FVG includes connected body gaps (old round-22 reading)", group = gL)
+chainDel  = input.bool(true, "Same-type delete: compare only with zones still shown", group = gL)
+htfInv    = input.bool(true, "HTF FVG / VI / wick inversion", group = gL)
+invWick   = input.bool(false, "Inverted FVG / VI: delete on a wick, not only a close", group = gL)
+showTfY   = input.bool(false, "Use 12M levels", group = gL)
+gMg = "M5: Aggressive triggers"
+beTicks    = input.int(2, "Break-even once the trade is N ticks in profit", minval = 1, group = gMg)
+eLtf       = input.timeframe("1", "Intrabar timeframe (stop moves)", group = gMg)
+eUseBE     = input.bool(true, "Break-even when the trade is N ticks in profit", group = gMg)
+eArmHi     = input.bool(true, "Start trailing only after the entry candle's high breaks", group = gMg)
+eUseIR     = input.bool(true, "Immediate rebalance (intrabar)", group = gMg)
+eUseHTF    = input.bool(true, "HTF level retest (intrabar) / test into level (close)", group = gMg)
+eUseBB     = input.bool(true, "Big-body candle out of the range (intrabar)", group = gMg)
+eUseLQ     = input.bool(true, "Liquidity sweep, flips up (intrabar)", group = gMg)
+eUseOB     = input.bool(true, "Order block gained (intrabar)", group = gMg)
+eObRefine  = input.bool(true, "OB refine: trail under the lowest candle after the OB", group = gMg)
+eUseWK     = input.bool(true, "Big wick closure (close)", group = gMg)
+eUseSW     = input.bool(true, "Potential swing high, 3rd candle (close)", group = gMg)
+eUsePH     = input.bool(true, "Break of a prior high (intrabar)", group = gMg)
+eUseFV     = input.bool(true, "Lowest FVG of the move (close)", group = gMg)
+eUseFT     = input.bool(true, "FVG test and reject (close)", group = gMg)
+eUseWM     = input.bool(true, "Wick 50% retest after the wick closes (close)", group = gMg)
+eTolTk     = input.int(2, "Touch tolerance, ticks", minval = 0, group = gMg)
+eMinRoom   = input.int(4, "Intrabar moves: keep the stop at least N ticks from price", minval = 1, group = gMg)
+eAvgLen    = input.int(20, "Average lookback, bars", minval = 2, group = gMg)
+eBbMult    = input.float(2.0, "Big body = body > x * average body", minval = 1, group = gMg)
+eRangeLen  = input.int(5, "Range lookback for big-body breakout, bars", minval = 1, group = gMg)
+eObLen     = input.int(10, "Chart order block lookback, bars", minval = 2, maxval = 100, group = gMg)
+eWickMult  = input.float(1.5, "Big wick = wick > x * average range", minval = 0.5, group = gMg)
+eWickLife  = input.int(30, "Forget a big wick after N bars", minval = 1, group = gMg)
+ePhN       = input.int(2, "Prior high = pivot with N bars each side", minval = 1, group = gMg)
+eFvgOff    = input.int(1, "FVG trail: ticks below the FVG's bottom", minval = 0, group = gMg)
+
+// ───────── HTF level engine ─────────
+type Zone
+    float top
+    float bot
+    float mid
+    int   kind   // 0 FVG, 1 VI, 2 wick, 3 OB, 4 opening gap, 5 all-time high
+    int   t      // creation time
+    int   tf     // 4 yearly, 3 monthly, 2 weekly, 1 daily
+    float op   = na  // order block: the candle's open
+    int   side = 0   // 1 bullish (support), -1 bearish (resistance), 0 neither
+    float ct   = na  // FVG core (wick to wick, without joined body gaps): used by the same-kind delete rule
+    float cb   = na
+    bool  inv  = false  // FVG / VI closed through on its own timeframe = inverted (IFVG / iVI)
+
+// Keeps the newest `keep` zones of EACH type (2026-11-26: a shared limit let newer wicks/OBs push older FVGs out).
+addZone(array<Zone> zs, Zone z, int keep) =>
+    zs.unshift(z)
+    int cnt = 0
+    int cut = -1
+    for i = 0 to zs.size() - 1
+        if zs.get(i).kind == z.kind
+            cnt += 1
+            if cnt > keep
+                cut := i
+                break
+    if cut >= 0
+        zs.remove(cut)
+
+// Inversion (user 2026-11-26: IFVGs are marked as rectangles): a close of the zone's own timeframe beyond an FVG / VI / wick
+// flips it (IFVG / iVI, support <-> resistance). An inverted zone closed back through is removed (rules, pillar 1).
+// Returns true when the zone should be removed.
+invStep(Zone z, float c, float hi, float lo) =>
+    bool rm = false
+    if z.kind <= 2 and not na(c)   // FVG, VI, wick (wicks added 2026-11-26)
+        if not z.inv
+            if z.side == 1 and c < z.bot
+                z.inv := true
+                z.side := -1
+            else if z.side == -1 and c > z.top
+                z.inv := true
+                z.side := 1
+        else if (z.side == -1 and (invWick ? hi : c) > z.top) or (z.side == 1 and (invWick ? lo : c) < z.bot)
+            rm := true
+    rm
+
+// Runs inside the HTF context. Reads closed HTF bars only ([1], [2], [3]); the opening gap uses the current open.
+scan(int tfRank, int keep, float wk, int look, bool gapTF, bool athTF) =>
+    var array<Zone> zs = array.new<Zone>()
+    var Zone gap = na
+    var float ath = na
+    float o1 = open[1]
+    float h1 = high[1]
+    float l1 = low[1]
+    float c1 = close[1]
+    float o2 = open[2]
+    float h2 = high[2]
+    float l2 = low[2]
+    float c2 = close[2]
+    float h3 = high[3]
+    float l3 = low[3]
+    float o3 = open[3]
+    float c3 = close[3]
+    float h4 = high[4]
+    float l4 = low[4]
+    float uwPrev = ta.highest(high - math.max(open, close), 5)[2]
+    float lwPrev = ta.highest(math.min(open, close) - low, 5)[2]
+    float hiN    = ta.highest(high, look)[2]
+    float loN    = ta.lowest(low, look)[2]
+    float atrH   = ta.atr(14)[1]
+    if htfInv and zs.size() > 0
+        for i = zs.size() - 1 to 0
+            if invStep(zs.get(i), c1, h1, l1)
+                zs.remove(i)
+    if not na(h3) and not na(atrH)
+        float b1t = math.max(o1, c1)
+        float b1b = math.min(o1, c1)
+        float b2t = math.max(o2, c2)
+        float b2b = math.min(o2, c2)
+        // FVGs include connected body gaps (Magic 5 round 22, FVG video CXXaozxUERU 7:20-8:30).
+        float b3t = math.max(o3, c3)
+        float b3b = math.min(o3, c3)
+        if l1 > h3
+            float zb = fvgBody and b2b > b3t ? b3t : h3
+            float zt = fvgBody and b1b > b2t ? b1b : l1
+            // Drawn from candle 1 (time[3]) like the user's hand-drawn FVGs (2026-11-26).
+            addZone(zs, Zone.new(zt, zb, (zt + zb) / 2, 0, time[3], tfRank, na, 1, l1, h3), keep)
+        if h1 < l3
+            float zt = fvgBody and b2t < b3b ? b3b : l3
+            float zb = fvgBody and b1t < b2b ? b1t : h1
+            addZone(zs, Zone.new(zt, zb, (zt + zb) / 2, 0, time[3], tfRank, na, -1, l3, h1), keep)
+        // Volume imbalance (rounds 23-24): bodies of 2 adjacent candles gap; both candles close in the VI's
+        // direction; wicks don't matter. Checked one bar late (pair [3]-[2]) so a VI joined to an FVG on either
+        // side ([4]-[3]-[2] or [3]-[2]-[1]) is left inside that FVG instead of being drawn on its own.
+        if not na(h4)
+            if c3 > o3 and c2 > o2 and o2 > c3 and not (fvgBody and (l2 > h4 or l1 > h3))
+                Zone v = Zone.new(o2, c3, (o2 + c3) / 2, 1, time[3], tfRank, na, 1)
+                if not (htfInv and invStep(v, c1, h1, l1))
+                    addZone(zs, v, keep)
+            if c3 < o3 and c2 < o2 and o2 < c3 and not (fvgBody and (h2 < l4 or h1 < l3))
+                Zone v = Zone.new(c3, o2, (c3 + o2) / 2, 1, time[3], tfRank, na, -1)
+                if not (htfInv and invStep(v, c1, h1, l1))
+                    addZone(zs, v, keep)
+        if h1 - b1t > wk * uwPrev and h1 - b1t > 0.25 * atrH
+            addZone(zs, Zone.new(h1, b1t, (h1 + b1t) / 2, 2, time[1], tfRank, na, -1), keep)
+        if b1b - l1 > wk * lwPrev and b1b - l1 > 0.25 * atrH
+            addZone(zs, Zone.new(b1b, l1, (b1b + l1) / 2, 2, time[1], tfRank, na, 1), keep)
+        // Gained order blocks: highest up-close candle traded below its low / lowest down-close candle traded above its high.
+        if c2 > o2 and h2 >= hiN and l1 < l2
+            addZone(zs, Zone.new(h2, l2, (o2 + c2) / 2, 3, time[2], tfRank, o2, -1), keep)
+        if c2 < o2 and l2 <= loN and h1 > h2
+            addZone(zs, Zone.new(h2, l2, (o2 + c2) / 2, 3, time[2], tfRank, o2, 1), keep)
+    // Opening gaps (round 25): last close before the break -> first open after it, more than 1 tick.
+    // NWOG (weekly): current week only, so a week without a gap has none. NDOG (daily): a day without a gap
+    // carries the prior NDOG forward until a new one forms.
+    if gapTF and not na(c1)
+        if math.abs(open - c1) > 1.5 * syminfo.mintick
+            gap := Zone.new(math.max(open, c1), math.min(open, c1), (open + c1) / 2, 4, time, tfRank)
+        else if tfRank != 1
+            gap := na
+    if athTF and not na(h1)
+        ath := na(ath) ? h1 : math.max(ath, h1)
+    array<Zone> out = zs.copy()
+    if not na(gap)
+        out.push(gap)
+    if athTF and not na(ath)
+        out.push(Zone.new(ath, ath, ath, 5, time, tfRank))
+    out
+
+overlaps(Zone a, Zone b) =>
+    a.top >= b.bot and a.bot <= b.top
+
+// Rule 2: drop a zone overlapped by an earlier, kept higher-TF zone. Gaps and the ATH never block, and gaps are always kept.
+pick(array<Zone> src, array<Zone> higher) =>
+    array<Zone> res = array.new<Zone>()
+    if not na(src)
+        for z in src
+            bool blocked = false
+            // Round 30: anything that overlaps a higher-TF level is hidden, open gaps included (NWOG = W, NDOG = D).
+            // The ATH is a context line and never takes part. Old exceptions are toggles, OFF by default.
+            int lim = olGapsOut ? 4 : 5
+            if z.kind < lim
+                for hz in higher
+                    if hz.kind < lim and (not olKeepOld or hz.t <= z.t) and overlaps(z, hz)
+                        blocked := true
+                        break
+            if not blocked
+                res.push(z)
+    res
+
+// User rule 2026-11-26: within one timeframe, a zone overlapped by a NEWER zone of the same type is deleted.
+// Opening gaps and the ATH are single zones per timeframe and don't take part.
+dedupe(array<Zone> src) =>
+    array<Zone> res = array.new<Zone>()
+    if not na(src)
+        for z in src
+            bool older = false
+            if sameDel and z.kind < 4
+                // src is newest first within each type, so `res` holds only newer zones that are still shown.
+                array<Zone> pool = chainDel ? res : src
+                for o in pool
+                    // FVGs compare their wick-to-wick cores: a body gap shared by two neighbouring FVGs
+                    // (e.g. NQ M Apr close 27,596 / May open 27,631.75) joins both but is not an overlap.
+                    bool hit = z.kind == 0 and fvgCore ? (nz(z.ct, z.top) >= nz(o.cb, o.bot) and nz(z.cb, z.bot) <= nz(o.ct, o.top)) : overlaps(z, o)
+                    if o.kind == z.kind and o.t > z.t and hit
+                        older := true
+                        break
+            if not older
+                res.push(z)
+    res
+
+buildZones(array<Zone> y, array<Zone> m, array<Zone> w, array<Zone> d) =>
+    array<Zone> all = na(y) ? array.new<Zone>() : dedupe(y)
+    array<Zone> keptM = pick(dedupe(m), all)
+    all.concat(keptM)
+    array<Zone> keptW = pick(dedupe(w), all)
+    all.concat(keptW)
+    array<Zone> keptD = pick(dedupe(d), all)
+    all.concat(keptD)
+    all
+
+levelsOf(Zone z) =>
+    array<float> out = array.new<float>()
+    float rng = z.top - z.bot
+    if z.kind == 5
+        out.push(z.top)
+    else if z.kind == 3
+        out.push(z.top)
+        if not na(z.op)
+            out.push(z.op)
+        out.push(z.mid)
+        out.push(z.bot)
+    else
+        out.push(z.top)
+        out.push(z.bot + 0.75 * rng)
+        out.push(z.bot + 0.5 * rng)
+        out.push(z.bot + 0.25 * rng)
+        out.push(z.bot)
+    out
+
+array<Zone> zY = request.security(syminfo.tickerid, "12M", scan(4, keepN, wickK, obLook, false, false), lookahead = barmerge.lookahead_on)
+array<Zone> zM = request.security(syminfo.tickerid, "1M", scan(3, keepN, wickK, obLook, false, true), lookahead = barmerge.lookahead_on)
+array<Zone> zW = request.security(syminfo.tickerid, "1W", scan(2, keepN, wickK, obLook, true, false), lookahead = barmerge.lookahead_on)
+array<Zone> zD = request.security(syminfo.tickerid, "1D", scan(1, keepN, wickK, obLook, true, false), lookahead = barmerge.lookahead_on)
+
+eHi(int d, int i) =>
+    d == 1 ? high[i] : -low[i]
+eLo(int d, int i) =>
+    d == 1 ? low[i] : -high[i]
+eOp(int d, int i) =>
+    d * open[i]
+eCl(int d, int i) =>
+    d * close[i]
+
+float eTick = syminfo.mintick
+string eLtfUse = timeframe.in_seconds(eLtf) < timeframe.in_seconds() ? eLtf : timeframe.period
+[eIO, eIH, eIL, eIC] = request.security_lower_tf(syminfo.tickerid, eLtfUse, [open, high, low, close])
+float eAvgBody  = ta.sma(math.abs(close - open), eAvgLen)
+float eAvgRange = ta.sma(high - low, eAvgLen)
+float eHiN = ta.highest(high, eRangeLen)[1]
+float eLoN = ta.lowest(low, eRangeLen)[1]
+float ePhI = ta.pivothigh(high, ePhN, ePhN)
+float ePlI = ta.pivotlow(low, ePhN, ePhN)
+
+var bool  eIn        = false   // the engine is managing the open position
+var int   eDir       = 1
+var float eEntryPx   = na      // mirrored (long view)
+var float eStop0     = na
+var float eTrail     = na
+var int   eEntryBar  = na
+var float eEntryHi   = na
+var bool  eBeDone    = false
+var bool  eArmed     = false
+var bool  eFvFirst   = true
+var array<float> eFvTop = array.new<float>()
+var array<float> eFvBot = array.new<float>()
+// Per direction (index 0 long, 1 short), tracked on every bar so the state is the same as M5 Stop's when the trade starts.
+var array<float> ePriorHi = array.new<float>(2, na)
+var array<float> eWkTop   = array.new<float>(2, na)
+var array<float> eWkBase  = array.new<float>(2, na)
+var array<int>   eWkBar   = array.new<int>(2, na)
+var array<float> eWMid    = array.new<float>(2, na)
+var array<int>   eWMidBar = array.new<int>(2, na)
+int   eWhy = 0
+
+// Hand-off: a new fill from this strategy's own entry starts the engine with the setup's initial stop.
+// shortcut: the fill candle itself is left to the tester (no intrabar BE replay on the fill bar), the engine starts on the next bar.
+var int eSeenBar = na
+if m5On and strategy.opentrades > 0
+    int fb = strategy.opentrades.entry_bar_index(strategy.opentrades - 1)
+    if na(eSeenBar) or fb != eSeenBar
+        eSeenBar  := fb
+        eDir      := strategy.position_size > 0 ? 1 : -1
+        eIn       := true
+        eBeDone   := false
+        eFvFirst  := true
+        eFvTop.clear()
+        eFvBot.clear()
+        eEntryPx  := eDir * strategy.position_avg_price
+        eStop0    := eDir * setupStop
+        if eStop0 >= eEntryPx
+            eStop0 := eLo(eDir, bar_index - fb) - eTick
+        eTrail    := eStop0
+        eEntryBar := fb
+        eEntryHi  := eHi(eDir, bar_index - fb)
+        eArmed    := not eArmHi
+
+if strategy.position_size == 0
+    eIn := false
+// Per-direction tracking on every bar (M5 Stop's priorHi and big-wick state), then this bar's wick-closed flags for the trade direction.
+array<bool>  eWkClosed = array.new<bool>(2, false)
+array<float> eWkStopA  = array.new<float>(2, na)
+if not na(ePhI)
+    ePriorHi.set(0, ePhI)
+if not na(ePlI)
+    ePriorHi.set(1, -ePlI)
+for x = 0 to 1
+    int   wd = x == 0 ? 1 : -1
+    float wH = eHi(wd, 0)
+    float wO = eOp(wd, 0)
+    float wC = eCl(wd, 0)
+    if not na(eWkTop.get(x)) and bar_index - eWkBar.get(x) > eWickLife
+        eWkTop.set(x, na)
+    if not na(eWkTop.get(x)) and wC > eWkTop.get(x)
+        eWkClosed.set(x, true)
+        eWkStopA.set(x, eWkBase.get(x) - eTick)
+        eWMid.set(x, (eWkTop.get(x) + eWkBase.get(x)) / 2)
+        eWMidBar.set(x, bar_index)
+        eWkTop.set(x, na)
+    if wH - math.max(wO, wC) > eWickMult * eAvgRange[1]
+        eWkTop.set(x, wH)
+        eWkBase.set(x, math.max(wO, wC))
+        eWkBar.set(x, bar_index)
+
+array<Zone> eZones = eIn ? buildZones(showTfY ? zY : na, zM, zW, zD) : array.new<Zone>()
+if eIn and strategy.position_size != 0 and bar_index > eEntryBar
+    int   xi   = eDir == 1 ? 0 : 1
+    float eTol = eTolTk * eTick
+    float eH0 = eHi(eDir, 0)
+    float eL0 = eLo(eDir, 0)
+    float eO0 = eOp(eDir, 0)
+    float eC0 = eCl(eDir, 0)
+    float eH1 = eHi(eDir, 1)
+    float eH2 = eHi(eDir, 2)
+    float eL1 = eLo(eDir, 1)
+    float eC1 = eCl(eDir, 1)
+    bool  eIrGap = math.min(eOp(eDir, 1), eCl(eDir, 1)) > math.max(eOp(eDir, 2), eCl(eDir, 2))
+    float eFvgB = fvgBody and eIrGap ? math.max(eOp(eDir, 2), eCl(eDir, 2)) : eH2
+    float eFvgT = fvgBody and math.min(eO0, eC0) > math.max(eOp(eDir, 1), eCl(eDir, 1)) ? math.min(eO0, eC0) : eL0
+    float eBodyRef = eAvgBody[1]
+    float eRangeTop = eDir == 1 ? eHiN : -eLoN
+    // Mirrored HTF level prices
+    array<float> eLv = array.new<float>()
+    if eUseHTF
+        for z in eZones
+            for p in levelsOf(z)
+                eLv.push(eDir * p)
+    // Chart order block: lowest down candle in the lookback; "fresh" = nothing traded above its high since.
+    float eObLo = na
+    float eObHi = na
+    int   eObAgo = na
+    for i = 1 to eObLen
+        if eCl(eDir, i) < eOp(eDir, i) and (na(eObLo) or eLo(eDir, i) < eObLo)
+            eObLo := eLo(eDir, i)
+            eObHi := eHi(eDir, i)
+            eObAgo := i
+    bool  eObFresh = not na(eObAgo)
+    float eLowSince = na
+    if eObFresh and eObAgo > 1
+        for j = 1 to eObAgo - 1
+            if eHi(eDir, j) > eObHi
+                eObFresh := false
+            eLowSince := na(eLowSince) ? eLo(eDir, j) : math.min(eLowSince, eLo(eDir, j))
+    // Sub-bars of this candle (falls back to the candle itself when no intrabar data)
+    bool eHasLtf = eIO.size() > 0
+    array<float> aO = eHasLtf ? eIO : array.from(open)
+    array<float> aH = eHasLtf ? eIH : array.from(high)
+    array<float> aL = eHasLtf ? eIL : array.from(low)
+    array<float> aC = eHasLtf ? eIC : array.from(close)
+    float eFo = na
+    float eFh = na
+    float eFl = na
+    float eFc = na
+    bool  eStopHit = false
+    for k = 0 to aO.size() - 1
+        float eSo = eDir * aO.get(k)
+        float eSh = eDir == 1 ? aH.get(k) : -aL.get(k)
+        float eSl = eDir == 1 ? aL.get(k) : -aH.get(k)
+        float eSc = eDir * aC.get(k)
+        if k == 0
+            eFo := eSo
+            eFh := eSh
+            eFl := eSl
+        // 1) Stop check with the stop as it stood before this sub-bar (the tester's exit order does the actual exit)
+        if eSl <= eTrail
+            eStopHit := true
+            break
+        // 2) Grow the forming candle
+        eFh := math.max(eFh, eSh)
+        eFl := math.min(eFl, eSl)
+        eFc := eSc
+        // 3) Intrabar triggers on the forming candle
+        float cand = eTrail
+        int   code = 0
+        if eUseBE and not eBeDone and eFh >= eEntryPx + beTicks * eTick
+            eBeDone := true
+            if eEntryPx > cand
+                cand := eEntryPx
+                code := 1
+        if not eArmed and eFh > eEntryHi
+            eArmed := true
+        float pHi = ePriorHi.get(xi)
+        if eArmed and eUsePH and not na(pHi) and eH1 <= pHi and eFh > pHi
+            float s = eFl - eTick
+            ePriorHi.set(xi, na)
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 12
+        if eArmed and eUseIR and eH1 > eH2 and eFl <= eH2 + eTol and eFl >= eH2 - eTol and eFh > eH1
+            float s = (eIrGap ? math.min(eL1, eFl) : eFl) - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := eIrGap ? 11 : 2
+        if eArmed and eUseHTF
+            for lvl in eLv
+                if eC1 > lvl and eFl <= lvl + eTol and eFl >= lvl - 4 * eTol and eFh > eH1 and eFc > lvl
+                    float s = eFl - eTick
+                    if s > cand and s <= eFc - eMinRoom * eTick
+                        cand := s
+                        code := 3
+        if eArmed and eUseBB and eFc - eFo > eBbMult * eBodyRef and eFh > eRangeTop
+            float s = eFl - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 4
+        if eArmed and eUseLQ and eFl < eL1 and eFc > eFo and eFc > eL1
+            float s = eFl - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 5
+        if eArmed and eUseOB and eObFresh and eFh > eObHi
+            // Refine uses CLOSED candles after the OB only; the forming candle's low is just the current price.
+            float lowAfter = na(eLowSince) ? eObLo : eLowSince
+            float s = (eObRefine ? math.max(lowAfter, eObLo) : eObLo) - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 6
+        if cand > eTrail
+            eTrail := cand
+            eWhy := code
+    // Close-based rules (the finished candle; on history the bar is always confirmed)
+    if not eStopHit
+        float cand = eTrail
+        int   code = 0
+        if eArmed
+            // Lowest FVG of the move: the first FVG after entry; later FVGs are tracked for tests.
+            bool fvNew = false
+            if eL0 > eH2
+                fvNew := true
+                // "the lowest FVG" is used up only when it is the move actually applied (M5 Stop fix 2026-11-26, NQ 25 Nov 9:53 entry)
+                if eUseFV and eFvFirst
+                    float s = eFvgB - eFvgOff * eTick
+                    if s > cand and s < eC0
+                        cand := s
+                        code := 13
+                eFvTop.unshift(eFvgT)
+                eFvBot.unshift(eFvgB)
+                if eFvTop.size() > 10
+                    eFvTop.pop()
+                    eFvBot.pop()
+            // FVG test and reject: trades into an open FVG, closes back above it. The FVG created on this bar is skipped.
+            int fvLast = fvNew ? 1 : 0
+            if eFvTop.size() > fvLast
+                for i = eFvTop.size() - 1 to fvLast
+                    float ft = eFvTop.get(i)
+                    float fb = eFvBot.get(i)
+                    if eL0 < fb
+                        eFvTop.remove(i)
+                        eFvBot.remove(i)
+                    else if eUseFT and eL0 <= ft and eC0 > ft and eL0 - eTick > cand and eL0 - eTick < eC0
+                        cand := eL0 - eTick
+                        code := 14
+            // Wick 50% retest after the wick was closed above.
+            float wMidV = eWMid.get(xi)
+            if eUseWM and not na(wMidV) and bar_index > eWMidBar.get(xi)
+                if bar_index - eWMidBar.get(xi) > eWickLife or eL0 < wMidV - 4 * eTol
+                    eWMid.set(xi, na)
+                else if eL0 <= wMidV + eTol and eC0 > wMidV and eL0 - eTick > cand and eL0 - eTick < eC0
+                    cand := eL0 - eTick
+                    code := 15
+                    eWMid.set(xi, na)
+            float wkStopV = eWkStopA.get(xi)
+            if eUseWK and eWkClosed.get(xi) and wkStopV > cand and wkStopV < eC0
+                cand := wkStopV
+                code := 7
+            if eUseSW and eH1 > eH2 and eH0 < eH1 and eL0 - eTick > cand and eL0 - eTick < eC0
+                cand := eL0 - eTick
+                code := 8
+            if eUseHTF
+                for lvl in eLv
+                    if eH0 >= lvl - eTol and eO0 < lvl and eL0 - eTick > cand and eL0 - eTick < eC0
+                        cand := eL0 - eTick
+                        code := 10
+        if cand > eTrail
+            eTrail := cand
+            eWhy := code
+            if code == 13
+                eFvFirst := false
+
+if m5On and eIn and strategy.position_size != 0
+    string eid = eDir == 1 ? "L" : "S"
+    strategy.exit("x" + eid, eid, stop = eDir * eTrail, limit = m5KeepTgt ? setupTgt : na)
+plot(m5On and eIn and strategy.position_size != 0 ? eDir * eTrail : na, "M5 trailing stop", color.red, 2, plot.style_steplinebr)
+
 if eod
     strategy.close_all()
 

@@ -1,0 +1,91 @@
+//@version=6
+strategy("FVG Trend Pullback 3R", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
+
+tz = "America/New_York"
+rr         = input.float(3.0, "Target R:R", minval=1.0, step=0.5)
+riskPct    = input.float(0.4, "Risk % of equity per trade", minval=0.05, step=0.05)
+winSess    = input.session("1000-1400", "Entry window (NY)")
+maxTrades  = input.int(2, "Max trades per day", minval=1)
+expBars    = input.int(6, "Cancel unfilled order after N bars", minval=1)
+dispMult   = input.float(1.0, "Displacement: middle candle range >= x ATR", step=0.1)
+minStopAtr = input.float(0.5, "Min stop distance (x ATR)", step=0.1)
+entryMode  = input.string("Gap mid", "Entry", options=["Gap edge", "Gap mid"])
+stopMode   = input.string("Structure", "Stop", options=["Gap edge", "Structure"])
+beR        = input.float(1.5, "Move stop to breakeven at +x R (0 = off)", minval=0.0, step=0.25)
+
+inWin = not na(time(timeframe.period, winSess, tz))
+eod   = hour(time, tz) * 60 + minute(time, tz) >= 955 and hour(time, tz) < 17
+atr   = ta.atr(14)
+vw    = ta.vwap(hlc3)
+// non-repainting 15m trend
+[e20, e50] = request.security(syminfo.tickerid, "15", [ta.ema(close, 20)[1], ta.ema(close, 50)[1]], lookahead=barmerge.lookahead_on)
+bull = close > vw and e20 > e50
+bear = close < vw and e20 < e50
+
+var int trades = 0
+var int placed = na
+var float ePx = na
+var float rsk = na
+var float tgt = na
+var bool beDone = false
+if timeframe.change("D")
+    trades := 0
+
+disp = (high[1] - low[1]) >= dispMult * atr
+bullFvg = low > high[2] and close[1] > open[1] and disp
+bearFvg = high < low[2] and close[1] < open[1] and disp
+
+qtyFor(risk) => risk > 0 ? math.floor(strategy.equity * riskPct / 100 / (risk * syminfo.pointvalue)) : 0
+
+flat = strategy.position_size == 0
+canGo = inWin and flat and trades < maxTrades and na(placed)
+
+if canGo and bull and bullFvg
+    e = entryMode == "Gap mid" ? (low + high[2]) / 2 : low // mid = consequent encroachment
+    sl = stopMode == "Structure" ? low[2] : high[2] // structure = below the 3-candle origin
+    risk = math.max(e - sl, minStopAtr * atr)
+    q = qtyFor(risk)
+    if q > 0
+        strategy.entry("L", strategy.long, qty=q, limit=e)
+        strategy.exit("xL", "L", stop=e - risk, limit=e + rr * risk)
+        ePx := e
+        rsk := risk
+        tgt := e + rr * risk
+        beDone := false
+        placed := bar_index
+        trades += 1
+else if canGo and bear and bearFvg
+    e = entryMode == "Gap mid" ? (high + low[2]) / 2 : high
+    sl = stopMode == "Structure" ? high[2] : low[2]
+    risk = math.max(sl - e, minStopAtr * atr)
+    q = qtyFor(risk)
+    if q > 0
+        strategy.entry("S", strategy.short, qty=q, limit=e)
+        strategy.exit("xS", "S", stop=e + risk, limit=e - rr * risk)
+        ePx := e
+        rsk := risk
+        tgt := e - rr * risk
+        beDone := false
+        placed := bar_index
+        trades += 1
+
+// breakeven: losers that ran +x R first become scratches; target unchanged
+if beR > 0 and not beDone and strategy.position_size > 0 and high >= ePx + beR * rsk
+    strategy.exit("xL", "L", stop=ePx + syminfo.mintick, limit=tgt)
+    beDone := true
+if beR > 0 and not beDone and strategy.position_size < 0 and low <= ePx - beR * rsk
+    strategy.exit("xS", "S", stop=ePx - syminfo.mintick, limit=tgt)
+    beDone := true
+
+// expire unfilled orders; free the slot once flat again
+if not na(placed) and flat and (bar_index - placed >= expBars or not inWin)
+    strategy.cancel("L")
+    strategy.cancel("S")
+    placed := na
+if eod
+    strategy.cancel_all()
+    strategy.close_all()
+
+plot(vw, "VWAP", color.new(color.purple, 30))
+plotshape(inWin and bull and bullFvg, "Bull FVG", shape.triangleup, location.belowbar, color.green, size=size.tiny)
+plotshape(inWin and bear and bearFvg, "Bear FVG", shape.triangledown, location.abovebar, color.red, size=size.tiny)

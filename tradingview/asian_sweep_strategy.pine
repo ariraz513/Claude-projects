@@ -1,0 +1,81 @@
+//@version=6
+strategy("Asian Sweep + CHoCH Strategy", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, margin_long=0, margin_short=0)
+
+tz = "America/New_York"
+rr = input.float(2.0, "Target R:R", minval=1.0, step=0.5)
+useLimit = input.bool(true, "Entry at 50% retrace (limit). Off = market on CHoCH close")
+
+in1 = not na(time(timeframe.period, "1900-2000", tz)) // 1st Asian hour = range
+in2 = not na(time(timeframe.period, "2000-2100", tz)) // 2nd hour = sweep
+inX = not na(time(timeframe.period, "2030-2100", tz)) // execution window
+flat = not na(time(timeframe.period, "0200-0300", tz)) // flatten leftovers
+
+var float h1 = na
+var float l1 = na
+var float extH = na
+var float extL = na
+var bool sH = false
+var bool sL = false
+var bool done = false
+var float lastPL = na
+var float lastPH = na
+
+pl = ta.pivotlow(low, 3, 3)
+ph = ta.pivothigh(high, 3, 3)
+if not na(pl)
+    lastPL := pl
+if not na(ph)
+    lastPH := ph
+
+if in1
+    if not in1[1]
+        h1 := high
+        l1 := low
+        sH := false
+        sL := false
+        done := false
+        extH := na
+        extL := na
+    else
+        h1 := math.max(h1, high)
+        l1 := math.min(l1, low)
+if in2 and not na(h1)
+    if high > h1
+        sH := true
+        extH := na(extH) ? high : math.max(extH, high)
+    if low < l1
+        sL := true
+        extL := na(extL) ? low : math.min(extL, low)
+
+flatNow = strategy.position_size == 0
+shortSig = inX and sH and not done and flatNow and close < lastPL
+longSig  = inX and sL and not done and flatNow and close > lastPH
+
+if shortSig
+    done := true
+    e = useLimit ? (extH + close) / 2 : close
+    risk = extH - e
+    if useLimit
+        strategy.entry("S", strategy.short, limit=e)
+    else
+        strategy.entry("S", strategy.short)
+    strategy.exit("xS", "S", stop=extH, limit=e - rr * risk)
+if longSig
+    done := true
+    e = useLimit ? (extL + close) / 2 : close
+    risk = e - extL
+    if useLimit
+        strategy.entry("L", strategy.long, limit=e)
+    else
+        strategy.entry("L", strategy.long)
+    strategy.exit("xL", "L", stop=extL, limit=e + rr * risk)
+
+if not inX and strategy.position_size == 0
+    strategy.cancel_all() // unfilled retrace order expires at 21:00
+if flat
+    strategy.close_all()
+
+active = in1 or in2
+plot(active ? h1 : na, "Asian 1H high", color.orange, 2, plot.style_linebr)
+plot(active ? l1 : na, "Asian 1H low", color.orange, 2, plot.style_linebr)
+bgcolor(inX ? color.new(color.purple, 88) : na)

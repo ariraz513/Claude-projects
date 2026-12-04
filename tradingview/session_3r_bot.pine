@@ -1,0 +1,69 @@
+//@version=6
+strategy("3R Session Bot", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
+
+tz = "America/New_York"
+rr       = input.float(3.0, "Target R:R", minval=1.0, step=0.5)
+riskPct  = input.float(0.4, "Risk % of equity per trade", minval=0.05, step=0.05)
+orSess   = input.session("0930-0945", "Opening range (NY)")
+winSess  = input.session("0945-1100", "Entry window (NY)")
+stopMode = input.string("Opposite", "Stop", options=["Mid", "Opposite"])
+useTrend = input.bool(true, "Filter: 60m trend (EMA50) agrees")
+useVwap  = input.bool(true, "Filter: VWAP side")
+useVol   = input.bool(true, "Filter: volume > 20-bar avg")
+useBody  = input.bool(true, "Filter: strong breakout candle")
+useLiq   = input.bool(true, "Filter: no HTF level (PDH/PDL, 60m 24-bar H/L) before target")
+maxOrAtr = input.float(0.0, "Skip if OR range > x daily ATR (0 = off)", minval=0.0, step=0.05)
+
+inOrb = not na(time(timeframe.period, orSess, tz))
+inWin = not na(time(timeframe.period, winSess, tz))
+eod   = hour(time, tz) * 60 + minute(time, tz) >= 955 and hour(time, tz) < 17
+
+// non-repainting HTF data (last closed bars)
+[hC, hE, h24, l24] = request.security(syminfo.tickerid, "60", [close[1], ta.ema(close, 50)[1], ta.highest(high, 24)[1], ta.lowest(low, 24)[1]], lookahead=barmerge.lookahead_on)
+[pdh, pdl, dAtr] = request.security(syminfo.tickerid, "D", [high[1], low[1], ta.atr(14)[1]], lookahead=barmerge.lookahead_on)
+
+var float orH = na
+var float orL = na
+var bool traded = false
+if inOrb
+    if not inOrb[1]
+        orH := high
+        orL := low
+        traded := false
+    else
+        orH := math.max(orH, high)
+        orL := math.min(orL, low)
+
+vw = ta.vwap(hlc3)
+volOk = volume > ta.sma(volume, 20)
+bodyOk = math.abs(close - open) >= 0.5 * (high - low)
+sizeOk = maxOrAtr == 0 or (orH - orL) <= maxOrAtr * dAtr
+nxtUp = math.min(h24 > close ? h24 : 1e10, pdh > close ? pdh : 1e10)
+nxtDn = math.max(l24 < close ? l24 : -1e10, pdl < close ? pdl : -1e10)
+
+mid = (orH + orL) / 2
+stopL = stopMode == "Mid" ? mid : orL
+stopS = stopMode == "Mid" ? mid : orH
+riskL = close - stopL
+riskS = stopS - close
+
+ready = inWin and not traded and strategy.position_size == 0 and not na(orH) and sizeOk and (not useBody or bodyOk) and (not useVol or volOk)
+goL = ready and close > orH and close > open and (not useTrend or hC > hE) and (not useVwap or close > vw) and (not useLiq or nxtUp >= close + rr * riskL)
+goS = ready and close < orL and close < open and (not useTrend or hC < hE) and (not useVwap or close < vw) and (not useLiq or nxtDn <= close - rr * riskS)
+
+qtyFor(risk) => risk > 0 ? math.floor(strategy.equity * riskPct / 100 / (risk * syminfo.pointvalue)) : 0
+
+if goL and qtyFor(riskL) > 0
+    traded := true
+    strategy.entry("L", strategy.long, qty=qtyFor(riskL))
+    strategy.exit("xL", "L", stop=stopL, limit=close + rr * riskL)
+if goS and qtyFor(riskS) > 0
+    traded := true
+    strategy.entry("S", strategy.short, qty=qtyFor(riskS))
+    strategy.exit("xS", "S", stop=stopS, limit=close - rr * riskS)
+if eod
+    strategy.close_all()
+
+plot(inWin or inOrb ? orH : na, "OR high", color.green, 2, plot.style_linebr)
+plot(inWin or inOrb ? orL : na, "OR low", color.red, 2, plot.style_linebr)
+bgcolor(inOrb ? color.new(color.blue, 85) : na)

@@ -1,5 +1,5 @@
 //@version=6
-strategy("ORB 15m + Confluence", overlay=true, initial_capital=50000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, process_orders_on_close=true)
+strategy("ORB 15m + Confluence", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, margin_long=0, margin_short=0, process_orders_on_close=true) // futures: 1 contract, no full-notional margin gate
 
 tz = "America/New_York"
 rr     = input.float(2.0, "Target R:R", minval=1.0, step=0.5)

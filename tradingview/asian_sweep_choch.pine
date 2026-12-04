@@ -1,8 +1,9 @@
 //@version=6
-indicator("Asian Sweep + CHoCH (video setup)", overlay=true, max_lines_count=200, max_labels_count=200)
+indicator("Asian Sweep + CHoCH (video setup)", overlay=true, max_lines_count=200, max_labels_count=200, max_boxes_count=50)
 
 tz = "America/New_York"
 rr = input.float(2.0, "Target R:R", minval=1.0, step=0.5)
+off = input.int(6, "1H candle panel: bars to the right", minval=1)
 
 in1 = not na(time(timeframe.period, "1900-2000", tz)) // 1st Asian hour = range
 in2 = not na(time(timeframe.period, "2000-2100", tz)) // 2nd hour = sweep
@@ -10,6 +11,12 @@ inX = not na(time(timeframe.period, "2030-2100", tz)) // execution window
 
 var float h1 = na
 var float l1 = na
+var float o1 = na
+var float c1 = na
+var float h2 = na
+var float l2 = na
+var float o2 = na
+var float c2 = na
 var float extH = na
 var float extL = na
 var bool sH = false
@@ -27,9 +34,15 @@ if not na(ph)
     lastPH := ph
 
 if in1
+    c1 := close
     if not in1[1]
         h1 := high
         l1 := low
+        o1 := open
+        h2 := na
+        l2 := na
+        o2 := na
+        c2 := na
         sH := false
         sL := false
         doneS := false
@@ -40,6 +53,14 @@ if in1
         h1 := math.max(h1, high)
         l1 := math.min(l1, low)
 if in2 and not na(h1)
+    c2 := close
+    if not in2[1]
+        h2 := high
+        l2 := low
+        o2 := open
+    else
+        h2 := math.max(h2, high)
+        l2 := math.min(l2, low)
     if high > h1
         sH := true
         extH := na(extH) ? high : math.max(extH, high)
@@ -68,6 +89,30 @@ if shortSig
 if longSig
     doneL := true
     draw(false)
+
+// 1H candles building, redrawn every tick on the last bar (right-hand panel)
+var array<box> bxs = array.new<box>()
+var array<line> lns = array.new<line>()
+var array<label> lbs = array.new<label>()
+candle(x, o, h, l, c, txt) =>
+    if not na(o)
+        col = c >= o ? color.green : color.red
+        bxs.push(box.new(x, math.max(o, c), x + 2, math.min(o, c), border_color=col, bgcolor=color.new(col, 40)))
+        lns.push(line.new(x + 1, h, x + 1, math.max(o, c), color=col, width=2))
+        lns.push(line.new(x + 1, math.min(o, c), x + 1, l, color=col, width=2))
+        lbs.push(label.new(x + 1, l, txt, style=label.style_label_up, color=color.new(color.gray, 70), textcolor=color.white, size=size.small))
+if barstate.islast
+    for b in bxs
+        box.delete(b)
+    for ln in lns
+        line.delete(ln)
+    for lb in lbs
+        label.delete(lb)
+    bxs.clear()
+    lns.clear()
+    lbs.clear()
+    candle(bar_index + off, o1, h1, l1, c1, "1H 19:00")
+    candle(bar_index + off + 4, o2, h2, l2, c2, "1H 20:00")
 
 active = in1 or in2
 plot(active ? h1 : na, "Asian 1H high", color.orange, 2, plot.style_linebr)

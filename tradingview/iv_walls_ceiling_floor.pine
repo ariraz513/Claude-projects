@@ -1,0 +1,47 @@
+//@version=6
+// IV walls = expected move priced by options (implied vol index or historical vol) around the prior close.
+// Ceiling / floor = first strike beyond the expected move (where dealers' exposure flips); fade price back into the range.
+// Real dealer exposure needs the options chain, which Pine can't read: type the real levels into the manual inputs when you have them.
+indicator("IV Walls + MM Ceiling/Floor", overlay=true)
+
+src   = input.string("VXN (Nasdaq IV)", "Volatility", options=["VXN (Nasdaq IV)", "VIX (S&P IV)", "Historical vol"])
+hvLen = input.int(20, "Historical vol length, days", minval=2)
+days  = input.float(1, "Horizon, trading days (1 = today / 0DTE)", minval=0.1, step=0.5)
+step  = input.float(0, "Strike step (0 = auto)", minval=0)
+band  = input.float(0.1, "Ceiling/floor band thickness, x expected move", minval=0.01, step=0.05)
+manC  = input.float(0, "Manual ceiling (0 = auto)", minval=0)
+manF  = input.float(0, "Manual floor (0 = auto)", minval=0)
+show2 = input.bool(true, "Show 2σ IV walls")
+sig   = input.bool(true, "Reversal signals at ceiling / floor")
+
+// prior daily close + vol, from closed daily bars (non-repainting)
+[pc, hv] = request.security(syminfo.tickerid, "D", [close[1], ta.stdev(math.log(close / close[1]), hvLen)[1] * math.sqrt(252)], lookahead=barmerge.lookahead_on)
+vx = request.security(src == "VIX (S&P IV)" ? "CBOE:VIX" : "CBOE:VXN", "D", close[1], lookahead=barmerge.lookahead_on)
+iv = src == "Historical vol" ? hv : vx / 100
+em = pc * iv * math.sqrt(days / 252)
+
+stp = step > 0 ? step : pc > 5000 ? 25 : pc > 1000 ? 5 : pc > 100 ? 1 : 0.5
+ceil = manC > 0 ? manC : math.ceil((pc + em) / stp) * stp
+flr  = manF > 0 ? manF : math.floor((pc - em) / stp) * stp
+bw = band * em
+
+newDay = timeframe.change("D")
+pC1 = plot(newDay ? na : ceil, "Ceiling", color.red, 2, plot.style_linebr)
+pC2 = plot(newDay ? na : ceil + bw, "Ceiling band", color.new(color.red, 100), 1, plot.style_linebr)
+fill(pC1, pC2, color.new(color.red, 75))
+pF1 = plot(newDay ? na : flr, "Floor", color.green, 2, plot.style_linebr)
+pF2 = plot(newDay ? na : flr - bw, "Floor band", color.new(color.green, 100), 1, plot.style_linebr)
+fill(pF1, pF2, color.new(color.green, 75))
+plot(newDay ? na : pc + em, "IV wall +1σ", color.blue, 1, plot.style_linebr)
+plot(newDay ? na : pc - em, "IV wall -1σ", color.blue, 1, plot.style_linebr)
+plot(show2 and not newDay ? pc + 2 * em : na, "IV wall +2σ", color.new(color.blue, 50), 1, plot.style_linebr)
+plot(show2 and not newDay ? pc - 2 * em : na, "IV wall -2σ", color.new(color.blue, 50), 1, plot.style_linebr)
+plot(newDay ? na : pc, "Prior close", color.new(color.gray, 40), 1, plot.style_linebr)
+
+// reversal: trades into the ceiling / floor and closes back inside the range
+shortSig = sig and high >= ceil and close < ceil
+longSig  = sig and low <= flr and close > flr
+plotshape(shortSig, "Ceiling reject", shape.triangledown, location.abovebar, color.red, size=size.small)
+plotshape(longSig, "Floor reject", shape.triangleup, location.belowbar, color.green, size=size.small)
+alertcondition(shortSig, "Ceiling reject", "Price rejected the MM ceiling")
+alertcondition(longSig, "Floor reject", "Price rejected the MM floor")

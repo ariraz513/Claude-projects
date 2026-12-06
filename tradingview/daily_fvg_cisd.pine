@@ -1,6 +1,7 @@
 //@version=6
 // Short MzneV9W7Ffw: price taps a daily FVG, then on 1H the latest FVG inverts + structure breaks (CISD) -> enter,
 // stop above the tap high, target the sell-side (buy-side) liquidity. Run on the 1H chart.
+// TradingView USER;b3f82739481041bea202f4bbaa08d31c v1.0. MNQ1! 1h deep backtest 2025-01-01..2026-12-04: 12 trades, 25% win, PF 1.11, +$310, DD 1.9% (11 short +$575, 1 long -$265). Too few trades to judge.
 strategy("Daily FVG + 1H CISD", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
 
 riskPct = input.float(0.4, "Risk % of equity per trade", minval=0.05, step=0.05)

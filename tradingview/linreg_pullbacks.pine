@@ -1,0 +1,42 @@
+//@version=6
+// Instagram reel DgbFosiB2vS: regression line auto-fitted to the last 200 candles + ±1/2/3σ bands.
+// Uptrend: bid the -2σ, stop below -3σ, target the other side (+2σ). Downtrend mirror added.
+// TradingView USER;cdf069e9faaa4f96a5283f8085f705b9
+indicator("Linear Regression Pullbacks", overlay=true, max_bars_back=1000)
+
+len = input.int(200, "Lookback (candles)", minval=20, maxval=900)
+
+mid   = ta.linreg(close, len, 0)
+slope = mid - ta.linreg(close, len, 1)
+float ss = 0.0
+for i = 0 to len - 1
+    r = close[i] - (mid - slope * i)
+    ss += r * r
+dev = math.sqrt(ss / len)
+band(m) => mid + m * dev
+
+// Channel over the last `len` candles, as in the video
+var lines = array.new<line>()
+if barstate.islast
+    for k = 0 to 6
+        m = k - 3
+        x1 = bar_index - len + 1
+        y1 = mid - slope * (len - 1) + m * dev
+        if lines.size() < 7
+            c = m == 0 ? color.purple : math.abs(m) == 1 ? color.green : math.abs(m) == 2 ? color.yellow : color.red
+            lines.push(line.new(x1, y1, bar_index, band(m), color=c, width=m == 0 ? 2 : 1))
+        else
+            lines.get(k).set_xy1(x1, y1)
+            lines.get(k).set_xy2(bar_index, band(m))
+
+// Signals: first touch of ±2σ in the direction of the slope
+lo2 = band(-2)
+hi2 = band(2)
+longSig  = slope > 0 and low <= lo2 and low[1] > lo2[1]
+shortSig = slope < 0 and high >= hi2 and high[1] < hi2[1]
+plotshape(longSig, "LRP long", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(shortSig, "LRP short", shape.triangledown, location.abovebar, color.red, size=size.small)
+plot(longSig ? band(-3) - syminfo.mintick : shortSig ? band(3) + syminfo.mintick : na, "Stop", color.red, 3, plot.style_circles)
+plot(longSig ? hi2 : shortSig ? lo2 : na, "Target", color.aqua, 3, plot.style_circles)
+alertcondition(longSig, "LRP long", "Uptrend pullback to -2σ")
+alertcondition(shortSig, "LRP short", "Downtrend pullback to +2σ")

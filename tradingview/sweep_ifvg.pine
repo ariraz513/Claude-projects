@@ -1,0 +1,91 @@
+//@version=6
+// YouTube Short ZOE0RkbtoIQ: price sweeps liquidity (a swing high/low), the sweep leg leaves an FVG,
+// then a close through that FVG inverts it (iFVG) -> enter, stop beyond the sweep extreme, target 2R.
+// Best after the open on 1m/5m NQ/ES.
+// TradingView USER;73935a1e6c4e44b885f9aaf4d7f4ad82
+indicator("Sweep + iFVG", overlay=true, max_boxes_count=200, max_lines_count=400, max_labels_count=300)
+
+pivN    = input.int(5, "Liquidity = swing with N bars each side", minval=1)
+fvgBack = input.int(5, "FVG must form at most N bars before the sweep", minval=0)
+win     = input.int(20, "Setup expires N bars after the sweep", minval=1)
+rr      = input.float(2.0, "Target R:R", minval=0.5, step=0.5)
+
+ph = ta.pivothigh(high, pivN, pivN)
+pl = ta.pivotlow(low, pivN, pivN)
+var float liqH = na
+var int liqHb = na
+var float liqL = na
+var int liqLb = na
+if not na(ph)
+    liqH := ph
+    liqHb := bar_index - pivN
+if not na(pl)
+    liqL := pl
+    liqLb := bar_index - pivN
+
+// Latest bullish / bearish FVG (bar = middle candle)
+var float bTop = na
+var float bBot = na
+var int bBar = na
+var float rTop = na
+var float rBot = na
+var int rBar = na
+if low > high[2]
+    bTop := low
+    bBot := high[2]
+    bBar := bar_index - 1
+if high < low[2]
+    rTop := low[2]
+    rBot := high
+    rBar := bar_index - 1
+
+sweepMark(x, y, up) =>
+    line.new(x, y, bar_index, y, color=up ? color.purple : color.yellow, width=2)
+    label.new(bar_index, y, "LIQUIDITY", style=up ? label.style_label_down : label.style_label_up, color=up ? color.new(color.purple, 30) : color.new(color.yellow, 30), textcolor=up ? color.white : color.black, size=size.tiny)
+
+signal(x, top, bot, stop, isShort) =>
+    tgt = close + (isShort ? -1 : 1) * rr * math.abs(close - stop)
+    c = isShort ? color.red : color.green
+    box.new(x - 1, top, bar_index, bot, border_color=c, bgcolor=color.new(c, 85), text="iFVG", text_color=c, text_size=size.tiny)
+    line.new(bar_index, stop, bar_index + 10, stop, color=color.red, width=2)
+    line.new(bar_index, tgt, bar_index + 10, tgt, color=color.teal, width=2)
+    label.new(bar_index, isShort ? high : low, isShort ? "SHORT" : "LONG", style=isShort ? label.style_label_down : label.style_label_up, color=c, textcolor=color.white, size=size.small)
+
+// ── Short: sweep of a swing high, then close below the bullish FVG ──
+var int sSw = na
+var float sHi = na
+if not na(liqH) and high > liqH
+    sweepMark(liqHb, liqH, true)
+    sSw := bar_index
+    sHi := high
+    liqH := na
+if not na(sSw)
+    sHi := math.max(sHi, high)
+    if bar_index - sSw > win
+        sSw := na
+shortSig = not na(sSw) and not na(bBot) and bBar >= sSw - fvgBack and close < bBot
+if shortSig
+    signal(bBar, bTop, bBot, sHi + syminfo.mintick, true)
+    sSw := na
+    bBot := na
+
+// ── Long: sweep of a swing low, then close above the bearish FVG ──
+var int lSw = na
+var float lLo = na
+if not na(liqL) and low < liqL
+    sweepMark(liqLb, liqL, false)
+    lSw := bar_index
+    lLo := low
+    liqL := na
+if not na(lSw)
+    lLo := math.min(lLo, low)
+    if bar_index - lSw > win
+        lSw := na
+longSig = not na(lSw) and not na(rTop) and rBar >= lSw - fvgBack and close > rTop
+if longSig
+    signal(rBar, rTop, rBot, lLo - syminfo.mintick, false)
+    lSw := na
+    rTop := na
+
+alertcondition(shortSig, "Sweep + iFVG short", "High swept, bullish FVG inverted")
+alertcondition(longSig, "Sweep + iFVG long", "Low swept, bearish FVG inverted")

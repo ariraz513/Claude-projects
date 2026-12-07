@@ -1,0 +1,85 @@
+//@version=6
+// Trend breakout with the "Beat the Market" noise band (Zarattini, Aziz & Barbon, 2024). 5m chart, New York time.
+// Long: close > rising 16 SMA, close > high of the previous 8 candles, efficiency ratio(20) > 0.40,
+// close above the noise band. Shorts mirrored. Entries 9:40-15:00, stop 2x ATR, trail 3.5x ATR, flat 15:55.
+// TradingView USER;538ce688fb064616bf5fb99bc374f3b1. MNQ1! 5m: 2025 126 trades PF 1.32 +$7.6k DD 3.2%; 2026 124 trades PF 1.50 +$10.2k DD 2.5% (costs included).
+strategy("Noise Breakout Trend", overlay=true, initial_capital=100000, margin_long=0, margin_short=0, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.62, slippage=1)
+
+tz = "America/New_York"
+maLen    = input.int(16, "Average length (SMA)", minval=2)
+brkLen   = input.int(8, "Breakout: close beyond the previous N candles", minval=1)
+erLen    = input.int(20, "Efficiency ratio length", minval=2)
+erMin    = input.float(0.40, "Efficiency ratio minimum", step=0.05)
+nDays    = input.int(14, "Noise band: sessions averaged", minval=1, maxval=60)
+useNoise = input.bool(true, "Filter: close outside the noise band")
+stopAtr  = input.float(2.0, "Initial stop, x ATR(14)", step=0.25)
+trlAtr   = input.float(3.5, "Trailing stop, x ATR(14)", step=0.25)
+riskPct  = input.float(0.4, "Risk % of equity per trade (on the initial stop)", minval=0.05, step=0.05)
+side     = input.string("Both", "Direction", options=["Both", "Long only", "Short only"])
+
+mins  = hour(time, tz) * 60 + minute(time, tz)
+rth   = mins >= 570 and mins < 960            // 9:30-16:00
+inWin = mins >= 580 and mins < 900            // 9:40-15:00
+eod   = mins >= 955 and mins < 1020           // flat from 15:55
+
+ma  = ta.sma(close, maLen)
+atr = ta.atr(14)
+er  = math.abs(close - close[erLen]) / math.sum(math.abs(close - close[1]), erLen)
+hiN = ta.highest(high, brkLen)[1]
+loN = ta.lowest(low, brkLen)[1]
+
+// Noise band: for this time of day, the average |close / day open - 1| over the previous nDays sessions.
+// Band = max(day open, prior close) * (1 + sigma) / min(day open, prior close) * (1 - sigma) (gap-adjusted, as in the paper).
+var matrix<float> mv = matrix.new<float>(400, nDays, na)
+var float dOpen = na
+var float pClose = na
+var float lastRthClose = na
+var int day = -1
+newDay = rth and (not rth[1] or dayofmonth(time, tz) != dayofmonth(time[1], tz))
+if newDay
+    pClose := lastRthClose
+    dOpen := open
+    day += 1
+slot = math.max(0, math.min(399, int((mins - 570) * 60 / timeframe.in_seconds())))
+float sigma = na
+if rth and day >= 0
+    float sum = 0.0
+    int cnt = 0
+    for c = 0 to nDays - 1
+        v = mv.get(slot, c)
+        if not na(v)
+            sum += v
+            cnt += 1
+    sigma := cnt == nDays ? sum / cnt : na
+    mv.set(slot, day % nDays, math.abs(close / dOpen - 1))
+    lastRthClose := close
+upBand = math.max(dOpen, nz(pClose, dOpen)) * (1 + sigma)
+dnBand = math.min(dOpen, nz(pClose, dOpen)) * (1 - sigma)
+
+longOk  = inWin and side != "Short only" and close > ma and ma > ma[1] and close > hiN and er > erMin and (not useNoise or close > upBand)
+shortOk = inWin and side != "Long only" and close < ma and ma < ma[1] and close < loN and er > erMin and (not useNoise or close < dnBand)
+
+qtyFor(r) => r > 0 ? math.max(1, math.floor(strategy.equity * riskPct / 100 / (r * syminfo.pointvalue))) : 0
+
+var float stopPx = na
+if strategy.position_size == 0 and longOk
+    stopPx := close - stopAtr * atr
+    strategy.entry("L", strategy.long, qty=qtyFor(stopAtr * atr))
+    strategy.exit("xL", "L", stop=stopPx)
+else if strategy.position_size == 0 and shortOk
+    stopPx := close + stopAtr * atr
+    strategy.entry("S", strategy.short, qty=qtyFor(stopAtr * atr))
+    strategy.exit("xS", "S", stop=stopPx)
+if strategy.position_size > 0
+    stopPx := math.max(stopPx, high - trlAtr * atr)
+    strategy.exit("xL", "L", stop=stopPx)
+if strategy.position_size < 0
+    stopPx := math.min(stopPx, low + trlAtr * atr)
+    strategy.exit("xS", "S", stop=stopPx)
+if eod
+    strategy.close_all()
+
+plot(ma, "SMA", color.orange)
+plot(rth ? upBand : na, "Noise band upper", color.new(color.blue, 30), 1, plot.style_linebr)
+plot(rth ? dnBand : na, "Noise band lower", color.new(color.blue, 30), 1, plot.style_linebr)
+plot(strategy.position_size != 0 ? stopPx : na, "Stop", color.red, 1, plot.style_linebr)

@@ -1,0 +1,2186 @@
+//@version=6
+// Hasa Power Hour M5: the user's Magic 5 Strategy (entries + M5 Stop trail) run only in the power hour:
+// sweeps counted from 15:30, new entries 15:45-16:52 ET, everything flat at 16:52. Needs ETH (bars after 16:15) and a 1M chart.
+// Backtest 2026-01-01..2026-12-07, MNQ 1m, regular session only (no bars after 16:00): 15 trades, 33% win, PF 0.55, -$54.50 on 1 contract.
+// Magic 5 Strategy (Task 6a: pillars 2-3 state machine added to the Task 5 skeleton): inputs, shared HTF levels, liquidity and chart-TF detections.
+// The state machine, orders and stop engine are added in Tasks 6-8. NO orders, alerts or webhooks are created here.
+// Detection code is copied from trading_playbook.pine ("Trading Playbook") and marked // SHARED:<name>.
+// Where a block drew boxes / lines, the drawing was dropped; the data is kept in arrays and drawn only under the
+// "Show levels" input (default OFF). All times use "America/New_York" (not exchange time); prices use syminfo.mintick.
+// Bar magnifier / calc_on_order_fills choice: decided in Task 6 (orders); this skeleton only sets use_bar_magnifier = true.
+strategy("Hasa Power Hour M5", "Hasa PH", overlay = true, pyramiding = 0, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 2.5, slippage = 1, use_bar_magnifier = true, margin_long = 0, margin_short = 0, max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500)
+// margin 0 = no margin check: v6's default 100% margin made 1 NQ (~$520k notional) exceed the 100K test capital, so every entry was rejected.
+// commission 2.50 / slippage 1 tick = P1 (placeholder); strategy() args must be const, so change them here or in the Properties tab.
+
+// Memory fix (from the Playbook): only the candle data needs the long history.
+max_bars_back(open, 500)
+max_bars_back(high, 500)
+max_bars_back(low, 500)
+max_bars_back(close, 500)
+max_bars_back(time, 500)
+
+// ───────── Inputs: Playbook (user defaults kept) ─────────
+gL = "HTF levels (12M → Monthly → Weekly → Daily)"
+gH = "Style: HTF levels"
+gX = "Show: timeframes, types, labels, text"
+showLevels = input.bool(false, "Show levels", group = "Show levels", tooltip = "Draws the HTF levels, liquidity, chart-TF zones, wicks and the CME range. Default OFF (the Playbook draws them).")
+keepN      = input.int(6, "Zones remembered per timeframe, per type (FVG / VI / wick / OB)", minval = 1, maxval = 30, group = gL, tooltip = "Each type keeps its own newest N, so newer wicks or OBs can't push an older FVG out.")
+wickK      = input.float(1.0, "Big wick = wick > x * largest of the previous 5 wicks", minval = 0.5, group = gL)
+obRange    = input.string("Swing leg", "Order block range", options = ["Swing leg", "Last N bars"], group = gL, tooltip = "User 2026-11-26 (NQ M: Mar 2026 bullish, Sep 2026 bearish OBs). Swing leg: bullish OB = the lowest-closing down-close candle since the last 3-candle swing high; bearish OB = the highest-closing up-close candle since the last 3-candle swing low. Last N bars: the old window.")
+obLook     = input.int(10, "OB range = last N bars (only when range is \"Last N bars\")", minval = 3, maxval = 60, group = gL)
+nearATR    = input.float(2.0, "Draw zones within x * daily ATR of price", minval = 0.5, group = gL)
+olKeepOld = input.bool(false, "Overlap: a lower-TF level that formed before the higher one still counts (old rule)", group = gL)
+olGapsOut = input.bool(false, "Overlap: NWOG / NDOG exempt (never hidden, never hide) (old rule)", group = gL)
+sameDel   = input.bool(true, "Delete a zone overlapped by a newer zone of the same type and timeframe", group = gL, tooltip = "User rule 2026-11-26. E.g. a newer M FVG that overlaps an older M FVG deletes the older one. Across timeframes the higher timeframe still wins.")
+fvgCore   = input.bool(true, "Same-type delete: FVGs sharing only a body gap don't overlap", group = gL, tooltip = "2026-11-26, pending confirmation. A body gap between two FVGs joins both FVGs (FVG rule), but it doesn't make them overlap, so neither is deleted. Off = any shared price deletes the older FVG.")
+fvgBody   = input.bool(false, "FVG includes connected body gaps (old round-22 reading)", group = gL, tooltip = "Off (user 2026-11-26): an FVG runs between the opposite wick edges of candle 1 and candle 3, across candle 2's body. On: the edges move to the candle bodies when the bodies gap. With this off, a VI next to an FVG is drawn as its own VI.")
+chainDel  = input.bool(true, "Same-type delete: compare only with zones still shown", group = gL, tooltip = "2026-11-26, pending confirmation. Newest first: the newest zone of each type is kept; an older one is kept only if it doesn't overlap a newer one that is still shown. Off = an older zone is deleted if it overlaps any newer zone of its type, even one that was itself deleted.")
+htfInv    = input.bool(true, "HTF FVG / VI / wick inversion: close beyond = IFVG / iVI / inverted wick; closed back through = removed", group = gL)
+invWick   = input.bool(false, "Inverted FVG / VI: delete when price trades back beyond it (wick), not only on a close", group = gL, tooltip = "User 2026-11-26: a bullish FVG closed below becomes inverted; the next time price goes above it, it is deleted (mirror for bearish). Off = a close above / below deletes it (rules, pillar 1). On = any trade above / below.")
+obClr     = input.bool(true, "Order block closed through (bearish: close above its high; bullish: close below its low) = removed", group = gL, tooltip = "User rule 2026-11-26: such an OB's levels are no longer in play. Checked on the close of the OB's own timeframe (a Monthly OB on a Monthly close).")
+obShowN   = input.int(1, "Order blocks shown per side (bullish / bearish), per timeframe", minval = 1, maxval = 10, group = gX, tooltip = "User 2026-11-26: only the newest bullish and the newest bearish OB that is still in play.")
+colY      = input.color(color.black, "TF colors: 12M (year) / M / W / D", inline = "c1", group = gH)
+colM      = input.color(color.purple, "", inline = "c1", group = gH)
+colW      = input.color(color.orange, "", inline = "c1", group = gH)
+colD      = input.color(color.red, "", inline = "c1", group = gH)
+col4H     = input.color(color.gray, "TF colors: 4H / 1H / 15M / 5M / 1M", inline = "c2", group = gH)
+col1H     = input.color(color.blue, "", inline = "c2", group = gH)
+col15     = input.color(#39FF14, "", inline = "c2", group = gH)
+col5      = input.color(#FF69B4, "", inline = "c2", group = gH)
+col1      = input.color(color.yellow, "", inline = "c2", group = gH)
+colCME    = input.color(#FF69B4, "Opening CME range / liquidity", inline = "c3", group = gH)
+colLQ     = input.color(color.green, "", inline = "c3", group = gH)
+showTfY   = input.bool(false, "TF: 12M", group = gX, tooltip = "Timeframes drawn, top-down from the Monthly (user 2026-11-26). 12M is OFF by default; ON puts it above the Monthly again (also for trailing). A hidden M/W/D no longer hides the lower-timeframe levels it overlaps; trailing still uses M/W/D.")
+showTfM   = input.bool(true, "TF: M", group = gX)
+showTfW   = input.bool(true, "TF: W", group = gX)
+showTfD   = input.bool(true, "TF: D", group = gX)
+showKF    = input.bool(true, "Type: FVG", group = gX, tooltip = "HTF zone types drawn.")
+showKV    = input.bool(true, "Type: VI", group = gX)
+showKW    = input.bool(true, "Type: Wick", group = gX)
+showKO    = input.bool(true, "Type: OB", group = gX)
+showKG    = input.bool(true, "Type: NWOG/NDOG", group = gX)
+showKA    = input.bool(true, "Type: ATH", group = gX)
+showC1m   = input.bool(true, "Chart TF: 1M", group = gX, tooltip = "User 2026-11-26. Turns the chart-timeframe layers (FVG, VI, overlap, big wick, HTM wick) on or off for each chart timeframe. 1M also covers charts under 5 minutes (30s, 3m); 5M covers up to 15m; 15M covers 15m-30m; 1H covers 1h-2h; 4H covers 4h-12h. HTF levels use the 12M / M / W / D toggles above. Liquidity (1H / 15M) has its own switch and is not affected.")
+showC5m   = input.bool(true, "Chart TF: 5M", group = gX)
+showC15m  = input.bool(true, "Chart TF: 15M", group = gX)
+showC1h   = input.bool(true, "Chart TF: 1H", group = gX)
+showC4h   = input.bool(true, "Chart TF: 4H", group = gX)
+hideBelow = input.bool(true, "Hide levels from timeframes below the chart (e.g. D levels on the W chart)", group = gX, tooltip = "Pine can't reliably build lower-timeframe zones on a higher-timeframe chart, so they could differ from the ones on their own chart. M chart: M. W chart: M + W. D and lower: M + W + D.")
+
+chartTfColor() =>
+    int s = timeframe.in_seconds()
+    s < 300 ? col1 : s < 900 ? col5 : s < 3600 ? col15 : s < 14400 ? col1H : s < 86400 ? col4H : timeframe.isdaily ? colD : timeframe.isweekly ? colW : timeframe.ismonthly and timeframe.multiplier < 12 ? colM : colY
+color tfC = chartTfColor()
+int ctfSec = timeframe.in_seconds()
+ctfOn     = ctfSec < 300 ? showC1m : ctfSec < 900 ? showC5m : ctfSec < 3600 ? showC15m : ctfSec < 14400 ? showC1h : ctfSec < 86400 ? showC4h : true
+extendR = true
+
+// Chart-TF layers
+gV = "Chart-TF volume imbalances / overlaps"
+showVO  = input.bool(true, "Draw VIs and overlaps (chart timeframe)", group = gV)
+voKeep  = input.int(8, "Keep the newest N of each type", minval = 1, maxval = 40, group = gV)
+showCF  = input.bool(true, "Draw FVGs (chart timeframe)", group = gV, tooltip = "2026-11-26: the chart's own FVGs (e.g. 1M FVGs on the 1M chart). Wick to wick from candle 1 to candle 3. A close beyond = IFVG; closed back through = removed. A newer FVG that overlaps an older one deletes the older one.")
+cfKeep  = input.int(8, "FVGs: keep the newest N (placeholder)", minval = 1, maxval = 40, group = gV)
+gK = "Chart-TF big wicks"
+showBW = input.bool(true, "Mark the biggest up-wick and down-wick in the window", group = gK)
+bwInv  = input.bool(true, "Closed through = inverted wick; closed back through = dropped", group = gK)
+bwMode = input.string("Last swing high ↔ low (auto)", "Compare with candles in", options = ["Last swing high ↔ low (auto)", "Range you draw (price)", "Between the HTF levels around price"], group = gK)
+bwSwN  = input.int(10, "Swing = pivot with N bars each side (placeholder)", minval = 1, maxval = 20, group = gK)
+bwTop  = input.price(0.0, "Drawn range: top / bottom", inline = "bwr", group = gK)
+bwBot  = input.price(0.0, "", inline = "bwr", group = gK)
+bwLook = input.int(300, "Look back at most N bars", minval = 10, maxval = 470, group = gK)
+bwCnt  = input.bool(true, "Count filter: also bigger than the wicks of N candles on each side", group = gK)
+bwCntN = input.int(10, "N candles on each side", minval = 1, maxval = 20, group = gK)
+gHM = "Held-the-move (HTM) wicks"
+showHTM = input.bool(true, "Mark the held-the-move breakout wick on each side", group = gHM)
+htmLook = input.int(150, "Look back at most N bars", minval = 10, maxval = 300, group = gHM)
+htmMin  = input.int(2, "At least N holds before the breakout (placeholder)", minval = 1, group = gHM)
+gR = "Opening CME range (9:30:00-9:30:30 ET)"
+showCME = input.bool(true, "Draw the opening CME range", group = gR)
+cmeKeep = input.int(1, "Keep the last N days", minval = 1, maxval = 50, group = gR)
+gQ = "Liquidity (1H / 15M equal highs & lows)"
+showLQ = input.bool(true, "Auto-mark equal highs / lows", group = gQ)
+lqTol  = input.int(2, "Equal = within N ticks", minval = 0, group = gQ)
+lqLook = input.int(100, "Look back N bars on each TF (placeholder)", minval = 5, maxval = 150, group = gQ)
+lqSwept = input.bool(true, "Keep swept levels (faded)", group = gQ)
+lqSwing = input.bool(false, "Also mark any swing high / low (3-candle) as liquidity, not only equal highs / lows", group = gQ, tooltip = "Liquidity Explained video: stops sit above any respected high / below any respected low. Swing = the middle candle's high above both neighbours' highs (low: below both). Only unswept swings are drawn. Definition pending confirmation.")
+
+// ───────── Inputs: Magic 5 Strategy (spec toggles and placeholders) ─────────
+// Defaults per the spec (global-constraints). Every judgment value's title ends with "(placeholder)".
+gSw = "Sweep"
+swReclaim   = input.int(3, "Sweep sharp and fast: a 1M body closes back within N candles of the first trade-through, P2 (placeholder)", minval = 1, group = gSw)
+swMaxBeyond = input.int(5, "Sweep doesn't hang around: at most N 1M candles beyond the level in total, P3 (placeholder)", minval = 1, group = gSw)
+swStartH    = input.int(15, "Sweep counted from this hour (ET), P4 (Hasa: 15:30)", minval = 0, maxval = 23, group = gSw)
+swStartM    = input.int(30, "Sweep counted from this minute (ET), P4 (Hasa: 15:30)", minval = 0, maxval = 59, group = gSw)
+swReqSFP    = input.bool(false, "Require SFP (sweep candle closes back inside the level), P10 (placeholder)", group = gSw, tooltip = "OFF: an SFP only adds confidence and is logged. ON: trade only after an SFP-shaped sweep, so the backtest can compare the two.")
+
+gBi = "Bias"
+biasMT50   = input.bool(true, "MT levels: 50% of the body beyond the level counts as acceptance (otherwise whole body)", group = gBi, tooltip = "User decision: acceptance = a 1M body wholly beyond the level; on mean-threshold levels 50% of the body beyond is allowed.")
+biasAccTk  = input.int(1, "Acceptance: body beyond the level by at least N ticks (placeholder)", minval = 0, group = gBi)
+
+gEn = "Entries"
+entFvgHalf   = input.bool(true,  "1M FVG 0.5, first touch", group = gEn)
+entHtfDelay  = input.bool(true,  "HTF level retest: delayed", group = gEn)
+entHtfImm    = input.bool(false, "HTF level retest: immediate (offered only when AGGRESSIVE)", group = gEn)
+entHtfTickIn = input.bool(true,  "HTF level retest: tick-in", group = gEn)
+entObOpen    = input.bool(true,  "Gained OB: open", group = gEn)
+entObMT      = input.bool(true,  "Gained OB: mean threshold (MT)", group = gEn)
+entObFade    = input.bool(false, "OB fade", group = gEn)
+entObUngMT   = input.bool(false, "Ungained OB: MT hold (super aggressive)", group = gEn)
+entWick50    = input.bool(true,  "Wick 0.5", group = gEn)
+entWickSpec  = input.bool(true,  "Wick 0.5: Special wicks only", group = gEn)
+entVIPlain   = input.bool(false, "Plain VI / OL entry", group = gEn)
+entVIAggr    = input.bool(true,  "VI after the sweep when AGGRESSIVE and a move FVG is still unfilled, P11 (placeholder)", group = gEn)
+entIFVGIntra = input.bool(true, "Intra-candle IFVG", group = gEn)
+agBigMult    = input.float(2.0, "Aggressive: big body = body > N x the average body, P9 (placeholder)", minval = 0.5, step = 0.5, group = gEn)
+agBigLen     = input.int(20, "Aggressive: average body over N bars, P9 (placeholder)", minval = 2, group = gEn)
+agBigMin     = input.int(1, "Aggressive: at least N big-body candles in the trend direction, P9 (placeholder)", minval = 1, group = gEn)
+entStartH    = input.int(15, "New entries from hour / minute (ET)", minval = 0, maxval = 23, inline = "es", group = gEn)
+entStartM    = input.int(45, "", minval = 0, maxval = 59, inline = "es", group = gEn)
+entEndH      = input.int(16, "New entries until hour / minute (ET)", minval = 0, maxval = 23, inline = "ee", group = gEn)
+entEndM      = input.int(52, "", minval = 0, maxval = 59, inline = "ee", group = gEn)
+
+gSt = "Stops"
+stopTooBig = input.bool(false, "Stop too big (filter: wick 0.5 entry, still too big = no trade)", group = gSt, tooltip = "OFF by default (backtesting): the stop size is reported, the trade is not filtered.")
+beTicks    = input.int(2, "Break-even once the trade is N ticks in profit (user rule: 2)", minval = 1, group = gSt)
+
+// Task 7: M5 Stop engine (Aggressive method only), values and toggles as in magic5_trailing_stop.pine. Exit only by the stop (initial / BE / trail).
+gMg = "M5 Stop engine (Aggressive)"
+eLtf       = input.timeframe("1", "Intrabar timeframe (stop moves)", group = gMg, tooltip = "Same as M5 Stop. On a 1M chart the candle itself is the single sub-bar.")
+eUseBE     = input.bool(true, "Break-even when the trade is N ticks in profit", group = gMg)
+eArmHi     = input.bool(true, "Start trailing only after the entry candle's high breaks", group = gMg)
+eUseIR     = input.bool(true, "Immediate rebalance (intrabar)", group = gMg)
+eUseHTF    = input.bool(true, "HTF level retest (intrabar) / test into level (close)", group = gMg)
+eUseBB     = input.bool(true, "Big-body candle out of the range (intrabar)", group = gMg)
+eUseLQ     = input.bool(true, "Liquidity sweep, flips up (intrabar)", group = gMg)
+eUseOB     = input.bool(true, "Order block gained (intrabar)", group = gMg)
+eObRefine  = input.bool(true, "OB refine: trail under the lowest candle after the OB", group = gMg)
+eUseWK     = input.bool(true, "Big wick closure (close)", group = gMg)
+eUseSW     = input.bool(true, "Potential swing high, 3rd candle (close)", group = gMg)
+eUsePH     = input.bool(true, "Break of a prior high (intrabar)", group = gMg)
+eUseFV     = input.bool(true, "Lowest FVG of the move (close)", group = gMg)
+eUseFT     = input.bool(true, "FVG test and reject (close)", group = gMg)
+eUseWM     = input.bool(true, "Wick 50% retest after the wick closes (close)", group = gMg)
+eTolTk     = input.int(2, "Touch tolerance, ticks (placeholder)", minval = 0, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eMinRoom   = input.int(4, "Intrabar moves: keep the stop at least N ticks from price (placeholder)", minval = 1, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eAvgLen    = input.int(20, "Average lookback, bars (placeholder)", minval = 2, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eBbMult    = input.float(2.0, "Big body = body > x * average body (placeholder)", minval = 1, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eRangeLen  = input.int(5, "Range lookback for big-body breakout, bars (placeholder)", minval = 1, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eObLen     = input.int(10, "Chart order block lookback, bars (placeholder)", minval = 2, maxval = 100, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eWickMult  = input.float(1.5, "Big wick = wick > x * average range (placeholder)", minval = 0.5, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eWickLife  = input.int(30, "Forget a big wick after N bars (placeholder)", minval = 1, group = gMg, tooltip = "M5 Stop value, unchanged.")
+ePhN       = input.int(2, "Prior high = pivot with N bars each side (placeholder)", minval = 1, group = gMg, tooltip = "M5 Stop value, unchanged.")
+eFvgOff    = input.int(1, "FVG trail: ticks below the FVG's bottom (placeholder)", minval = 0, group = gMg, tooltip = "M5 Stop value, unchanged.")
+
+// Task 7, Step 2: forced entry for verifying the engine against M5 Stop. OFF = normal strategy. Bar times are ET.
+gTt = "Test trade (verification only)"
+tTestOn   = input.bool(false, "Test trade (verification only)", group = gTt, tooltip = "ON: one forced entry, filled at the entry price inside the bar that starts at the time below (a limit placed at the previous bar's close). Direction: stop below the entry = long, above = short. A setup in progress is dropped when it is placed; nothing is placed if a position is open. The M5 Stop engine then manages it like any trade.")
+tTestTime = input.time(timestamp("25 Nov 2026 14:53 +0000"), "Test trade: entry bar (09:53 ET on 25 Nov 2026 = 14:53 UTC)", group = gTt)
+tTestPx   = input.price(25155.25, "Test trade: entry price", group = gTt)
+tTestStop = input.price(25121.0, "Test trade: initial stop", group = gTt)
+
+gDb = "Debug"
+dbgExport = input.bool(false, "Debug export", group = gDb, tooltip = "ON: on the first bar at / after 08:00 ET each day (before 17:00) a label holds a compact JSON of that day's replay inputs: zones, liquidity, obs, wicks, cme. Best effort: label text is limited to about 4096 characters, so lists are cut ('trunc':true). The CME range is only known after 09:30, so the label is rewritten then. Off = the HTF arrays are only built on the last bar (memory).")
+evOn   = input.bool(true, "Event labels (SWEEP / BIAS / RESET)", group = gDb, tooltip = "One small yellow label per bar that has an event; events on the same bar share one label, formatted like sim/replay.py. Drawn only inside the date range below (max_labels_count 500 is shared with other labels).")
+snapDays = input.int(120, "Strategy zones / liquidity are kept for the last N days only (placeholder)", minval = 5, group = gDb, tooltip = "Memory: the HTF zone and liquidity arrays are handed to the chart only for HTF bars that end inside this many days before now. Older days have no zones, so no setup forms there.")
+tiTicks = input.int(2, "Tick-in provisional stop ticks (placeholder)", minval = 1, group = gEn, tooltip = "Resting tick-in limit: the stop starts this many ticks beyond the HTF level until the fill candle closes, then it moves to 1 tick beyond that candle's wick.")
+obKeep = input.int(5, "1M gained order blocks remembered (placeholder)", minval = 1, group = gEn)
+fvKeep = input.int(30, "1M FVGs remembered in the entry pool (placeholder)", minval = 3, group = gEn)
+evDays = input.int(5, "Event labels: only the last N days (placeholder)", minval = 1, group = gDb)
+
+// ───────── HTF level engine (SHARED from the Playbook) ─────────
+// SHARED:Zone
+type Zone
+    float top
+    float bot
+    float mid
+    int   kind   // 0 FVG, 1 VI, 2 wick, 3 OB, 4 opening gap, 5 all-time high
+    int   t      // creation time
+    int   tf     // 4 yearly, 3 monthly, 2 weekly, 1 daily
+    float op   = na  // order block: the candle's open
+    int   side = 0   // 1 bullish (support), -1 bearish (resistance), 0 neither
+    float ct   = na  // FVG core (wick to wick, without joined body gaps): used by the same-kind delete rule
+    float cb   = na
+    bool  inv  = false  // FVG / VI closed through on its own timeframe = inverted (IFVG / iVI)
+
+// SHARED:addZone
+addZone(array<Zone> zs, Zone z, int keep) =>
+    zs.unshift(z)
+    int cnt = 0
+    int cut = -1
+    for i = 0 to zs.size() - 1
+        if zs.get(i).kind == z.kind
+            cnt += 1
+            if cnt > keep
+                cut := i
+                break
+    if cut >= 0
+        zs.remove(cut)
+
+// SHARED:invStep
+invStep(Zone z, float c, float hi, float lo) =>
+    bool rm = false
+    if z.kind <= 2 and htfInv and not na(c)   // FVG, VI, wick (wicks added 2026-11-26)
+        if not z.inv
+            if z.side == 1 and c < z.bot
+                z.inv := true
+                z.side := -1
+            else if z.side == -1 and c > z.top
+                z.inv := true
+                z.side := 1
+        else if (z.side == -1 and (invWick ? hi : c) > z.top) or (z.side == 1 and (invWick ? lo : c) < z.bot)
+            rm := true
+    // Order block closed through on its own TF (user rule 2026-11-26): no longer in play.
+    if z.kind == 3 and obClr and not na(c)
+        if (z.side == -1 and c > z.top) or (z.side == 1 and c < z.bot)
+            rm := true
+    rm
+
+// SHARED:scan (hand-out changed: also on every HTF bar when Debug export is ON, deep-copied)
+scan(int tfRank, int keep, float wk, int look, bool gapTF, bool athTF) =>
+    var array<Zone> zs = array.new<Zone>()
+    var Zone gap = na
+    var float ath = na
+    float o1 = open[1]
+    float h1 = high[1]
+    float l1 = low[1]
+    float c1 = close[1]
+    float o2 = open[2]
+    float h2 = high[2]
+    float l2 = low[2]
+    float c2 = close[2]
+    float h3 = high[3]
+    float l3 = low[3]
+    float o3 = open[3]
+    float c3 = close[3]
+    float h4 = high[4]
+    float l4 = low[4]
+    float uwPrev = ta.highest(high - math.max(open, close), 5)[2]
+    float lwPrev = ta.highest(math.min(open, close) - low, 5)[2]
+    float hiN    = ta.highest(high, look)[2]
+    float loN    = ta.lowest(low, look)[2]
+    float atrH   = ta.atr(14)[1]
+    float hiC    = ta.highest(close, look)[1]
+    float loC    = ta.lowest(close, look)[1]
+    var Zone obBear = na
+    var Zone obBull = na
+    var bool obBearDone = false
+    var bool obBullDone = false
+    var float legMinC = na
+    var float legMaxC = na
+    if (htfInv or obClr) and zs.size() > 0
+        for i = zs.size() - 1 to 0
+            if invStep(zs.get(i), c1, h1, l1)
+                zs.remove(i)
+    if not na(h3) and not na(atrH)
+        float b1t = math.max(o1, c1)
+        float b1b = math.min(o1, c1)
+        float b2t = math.max(o2, c2)
+        float b2b = math.min(o2, c2)
+        // FVGs include connected body gaps (Magic 5 round 22, FVG video CXXaozxUERU 7:20-8:30).
+        float b3t = math.max(o3, c3)
+        float b3b = math.min(o3, c3)
+        if l1 > h3
+            float zb = fvgBody and b2b > b3t ? b3t : h3
+            float zt = fvgBody and b1b > b2t ? b1b : l1
+            // Drawn from candle 1 (time[3]) like the user's hand-drawn FVGs (2026-11-26).
+            addZone(zs, Zone.new(zt, zb, (zt + zb) / 2, 0, time[3], tfRank, na, 1, l1, h3), keep)
+        if h1 < l3
+            float zt = fvgBody and b2t < b3b ? b3b : l3
+            float zb = fvgBody and b1t < b2b ? b1t : h1
+            addZone(zs, Zone.new(zt, zb, (zt + zb) / 2, 0, time[3], tfRank, na, -1, l3, h1), keep)
+        // Volume imbalance (rounds 23-24): bodies of 2 adjacent candles gap; both candles close in the VI's
+        // direction; wicks don't matter. Checked one bar late (pair [3]-[2]) so a VI joined to an FVG on either
+        // side ([4]-[3]-[2] or [3]-[2]-[1]) is left inside that FVG instead of being drawn on its own.
+        if not na(h4)
+            if c3 > o3 and c2 > o2 and o2 > c3 and not (fvgBody and (l2 > h4 or l1 > h3))
+                Zone v = Zone.new(o2, c3, (o2 + c3) / 2, 1, time[3], tfRank, na, 1)
+                if not (htfInv and invStep(v, c1, h1, l1))
+                    addZone(zs, v, keep)
+            if c3 < o3 and c2 < o2 and o2 < c3 and not (fvgBody and (h2 < l4 or h1 < l3))
+                Zone v = Zone.new(c3, o2, (c3 + o2) / 2, 1, time[3], tfRank, na, -1)
+                if not (htfInv and invStep(v, c1, h1, l1))
+                    addZone(zs, v, keep)
+        if h1 - b1t > wk * uwPrev and h1 - b1t > 0.25 * atrH
+            addZone(zs, Zone.new(h1, b1t, (h1 + b1t) / 2, 2, time[1], tfRank, na, -1), keep)
+        if b1b - l1 > wk * lwPrev and b1b - l1 > 0.25 * atrH
+            addZone(zs, Zone.new(b1b, l1, (b1b + l1) / 2, 2, time[1], tfRank, na, 1), keep)
+        // Order blocks (rules, pillar 4; detection fixed 2026-11-26). Bearish = the highest-CLOSING up-close candle
+        // of the last N bars; bullish = the lowest-closing down-close candle. Added once gained: any later candle
+        // trades below its low (bearish) / above its high (bullish), not only the next one.
+        if not na(obBear) and not obBearDone and l1 < obBear.bot
+            addZone(zs, obBear.copy(), keep)
+            obBearDone := true
+        if not na(obBull) and not obBullDone and h1 > obBull.top
+            addZone(zs, obBull.copy(), keep)
+            obBullDone := true
+        // Swing leg (user 2026-11-26): closes since the last confirmed 3-candle swing high (down leg) / swing low (up leg).
+        if h2 > h3 and h2 > h1
+            legMinC := math.min(c2, c1)
+        else
+            legMinC := na(legMinC) ? c1 : math.min(legMinC, c1)
+        if l2 < l3 and l2 < l1
+            legMaxC := math.max(c2, c1)
+        else
+            legMaxC := na(legMaxC) ? c1 : math.max(legMaxC, c1)
+        float bearRef = obRange == "Swing leg" ? legMaxC : hiC
+        float bullRef = obRange == "Swing leg" ? legMinC : loC
+        if c1 > o1 and c1 >= bearRef
+            obBear := Zone.new(h1, l1, (h1 + l1) / 2, 3, time[1], tfRank, o1, -1)
+            obBearDone := false
+        if c1 < o1 and c1 <= bullRef
+            obBull := Zone.new(h1, l1, (h1 + l1) / 2, 3, time[1], tfRank, o1, 1)
+            obBullDone := false
+    // Opening gaps (round 25): last close before the break -> first open after it, more than 1 tick.
+    // NWOG (weekly): current week only, so a week without a gap has none. NDOG (daily): a day without a gap
+    // carries the prior NDOG forward until a new one forms.
+    if gapTF and not na(c1)
+        if math.abs(open - c1) > 1.5 * syminfo.mintick
+            gap := Zone.new(math.max(open, c1), math.min(open, c1), (open + c1) / 2, 4, time, tfRank)
+        else if tfRank != 1
+            gap := na
+    if athTF and not na(h1)
+        ath := na(ath) ? h1 : math.max(ath, h1)
+    // Memory fix 2026-11-26: the zones are only drawn on the last bar, so the list is handed out only on the last
+    // HTF bar. Copying it on every HTF bar stored one full copy per bar.
+    array<Zone> out = na
+    // Strategy change (Task 6a, R19, fix F3): handed out (deep copies, because invStep mutates zones) only for HTF bars that end inside
+    // the last snapDays days (the daily snapshot reads them, independent of "Debug export"), on the last bar, and with Debug export.
+    if barstate.islast or dbgExport or na(time_close) or time_close >= timenow - snapDays * 86400000
+        out := array.new<Zone>()
+        for zc in zs
+            out.push(zc.copy())
+        if not na(gap)
+            out.push(gap.copy())
+        if athTF and not na(ath)
+            out.push(Zone.new(ath, ath, ath, 5, time, tfRank))
+    out
+
+// SHARED:overlaps
+overlaps(Zone a, Zone b) =>
+    a.top >= b.bot and a.bot <= b.top
+
+// SHARED:pick
+pick(array<Zone> src, array<Zone> higher) =>
+    array<Zone> res = array.new<Zone>()
+    if not na(src)
+        for z in src
+            bool blocked = false
+            // Round 30: anything that overlaps a higher-TF level is hidden, open gaps included (NWOG = W, NDOG = D).
+            // The ATH is a context line and never takes part. Old exceptions are toggles, OFF by default.
+            int lim = olGapsOut ? 4 : 5
+            if z.kind < lim
+                for hz in higher
+                    if hz.kind < lim and (not olKeepOld or hz.t <= z.t) and overlaps(z, hz)
+                        blocked := true
+                        break
+            if not blocked
+                res.push(z)
+    res
+
+// SHARED:dedupe
+dedupe(array<Zone> src) =>
+    array<Zone> res = array.new<Zone>()
+    if not na(src)
+        for z in src
+            bool older = false
+            if sameDel and z.kind < 4
+                // src is newest first within each type, so `res` holds only newer zones that are still shown.
+                array<Zone> pool = chainDel ? res : src
+                for o in pool
+                    // FVGs compare their wick-to-wick cores: a body gap shared by two neighbouring FVGs
+                    // (e.g. NQ M Apr close 27,596 / May open 27,631.75) joins both but is not an overlap.
+                    bool hit = z.kind == 0 and fvgCore ? (nz(z.ct, z.top) >= nz(o.cb, o.bot) and nz(z.cb, z.bot) <= nz(o.ct, o.top)) : overlaps(z, o)
+                    if o.kind == z.kind and o.t > z.t and hit
+                        older := true
+                        break
+            if not older
+                res.push(z)
+    res
+
+// SHARED:buildZones
+buildZones(array<Zone> y, array<Zone> m, array<Zone> w, array<Zone> d) =>
+    array<Zone> all = na(y) ? array.new<Zone>() : dedupe(y)
+    array<Zone> keptM = pick(dedupe(m), all)
+    all.concat(keptM)
+    array<Zone> keptW = pick(dedupe(w), all)
+    all.concat(keptW)
+    array<Zone> keptD = pick(dedupe(d), all)
+    all.concat(keptD)
+    all
+
+// SHARED:kindOn
+kindOn(int k) =>
+    k == 0 ? showKF : k == 1 ? showKV : k == 2 ? showKW : k == 3 ? showKO : k == 4 ? showKG : showKA
+
+// SHARED:tfAllowed
+tfAllowed(int tf) =>
+    string tfs = tf == 4 ? "12M" : tf == 3 ? "1M" : tf == 2 ? "1W" : "1D"
+    not hideBelow or timeframe.in_seconds() <= timeframe.in_seconds(tfs)
+
+// SHARED:shown
+shown(array<Zone> a, bool tfOn) =>
+    array<Zone> r = array.new<Zone>()
+    if tfOn and not na(a)
+        for z in a
+            if kindOn(z.kind) and tfAllowed(z.tf)
+                r.push(z)
+    r
+
+// SHARED:obLimit
+obLimit(array<Zone> a) =>
+    array<Zone> r = array.new<Zone>()
+    for z in a
+        if z.kind == 3
+            int nSide = 0
+            for q in r
+                if q.kind == 3 and q.side == z.side and q.tf == z.tf
+                    nSide += 1
+            if nSide < obShowN
+                r.push(z)
+        else
+            r.push(z)
+    r
+
+// SHARED:levelsOf
+levelsOf(Zone z) =>
+    array<float> out = array.new<float>()
+    float rng = z.top - z.bot
+    if z.kind == 5
+        out.push(z.top)
+    else if z.kind == 3
+        out.push(z.top)
+        if not na(z.op)
+            out.push(z.op)
+        out.push(z.mid)
+        out.push(z.bot)
+    else
+        out.push(z.top)
+        out.push(z.bot + 0.75 * rng)
+        out.push(z.bot + 0.5 * rng)
+        out.push(z.bot + 0.25 * rng)
+        out.push(z.bot)
+    out
+
+// SHARED:request.security (HTF zones + daily ATR)
+// HTF candles (12M/M/W/D) as the HTF chart shows them (user 2026-11-27: "Use monthly-chart open"): full session,
+// even on an RTH chart, whose own monthly open differs from the monthly chart's. Intraday levels stay on the chart session.
+htfFull = input.bool(true, "HTF candles = full session (as the monthly chart)", group = "Show levels", tooltip = "ON (rule): 12M/M/W/D candles (opens, OBs, FVGs) come from the full session, as on the HTF chart. OFF: from the chart session (RTH chart = a different monthly open).")
+string htfTk = htfFull ? ticker.modify(syminfo.tickerid, session.extended) : syminfo.tickerid
+array<Zone> zY = request.security(htfTk, "12M", scan(4, keepN, wickK, obLook, false, false), lookahead = barmerge.lookahead_on)
+array<Zone> zM = request.security(htfTk, "1M", scan(3, keepN, wickK, obLook, false, true), lookahead = barmerge.lookahead_on)
+array<Zone> zW = request.security(htfTk, "1W", scan(2, keepN, wickK, obLook, true, false), lookahead = barmerge.lookahead_on)
+array<Zone> zD = request.security(htfTk, "1D", scan(1, keepN, wickK, obLook, true, false), lookahead = barmerge.lookahead_on)
+float dAtr = request.security(htfTk, "1D", ta.atr(14)[1], lookahead = barmerge.lookahead_on)
+
+// Small helpers (SHARED from the Playbook)
+sizeOf(string s) =>
+    s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : s == "Large" ? size.large : s == "Huge" ? size.huge : size.small
+tfColor(int tf) =>
+    tf == 4 ? colY : tf == 3 ? colM : tf == 2 ? colW : colD
+tfName(int tf) =>
+    tf == 4 ? "Y" : tf == 3 ? "M" : tf == 2 ? "W" : "D"
+tfFull(int tf) =>
+    tf == 4 ? "Yearly (12M)" : tf == 3 ? "Monthly" : tf == 2 ? "Weekly" : "Daily"
+kindName(int k) =>
+    switch k
+        0 => "FVG"
+        1 => "VI"
+        2 => "Wick"
+        3 => "OB"
+        4 => "Open gap"
+        => "ATH"
+zTitle(Zone z) =>
+    z.kind == 5 ? "ATH" : z.kind == 4 ? (z.tf == 2 ? "NWOG" : z.tf == 1 ? "NDOG" : tfName(z.tf) + " Open gap") : tfName(z.tf) + " " + (z.side == 1 ? "Bull " : z.side == -1 ? "Br " : "") + (z.inv ? (z.kind == 0 ? "IFVG" : z.kind == 1 ? "iVI" : "Inverted wick") : kindName(z.kind))
+pxs(float p) =>
+    str.tostring(p, format.mintick)
+
+// ───────── Day gate and result lists (new) ─────────
+string NY = "America/New_York"
+int dayKey = year(time, NY) * 10000 + month(time, NY) * 100 + dayofmonth(time, NY)
+int todMin = hour(time, NY) * 60 + minute(time, NY)
+// Entry / sweep window minutes (NY), declared early: used by the export block and Task 6 below.
+int swStartMin = swStartH * 60 + swStartM
+int entEndMin  = entEndH * 60 + entEndM
+int entStartMin = entStartH * 60 + entStartM
+// First bar at / after 08:00 ET each day (and before the 17:00 halt) while "Debug export" is ON.
+var int expDay = 0
+bool expBar = false
+if dbgExport and todMin >= 480 and todMin < 1020 and dayKey != expDay
+    expBar := true
+    expDay := dayKey
+// The expensive "levels now" lists are built on the last bar, and on export bars.
+bool evalBar = barstate.islast or expBar
+
+type Wk
+    int   t
+    float top
+    float bot
+    int   side   // -1 up-wick (resistance), 1 down-wick (support)
+    string kind  // "BW" big wick, "HTM" held-the-move wick
+    bool  inv
+
+type LQ
+    float px
+    int   side   // 1 highs, -1 lows
+    string tf
+    bool  swept
+    int   t0
+    int   t1
+
+var array<Wk> wks = array.new<Wk>()
+var array<Zone> obDay = array.new<Zone>()   // every 1M OB gained today (debug export at the end of the window)
+var array<Zone> obG = array.new<Zone>()   // 1M OBs (SHARED:ob-1m, Task 6b): gained, still valid; newest first. Declared here for the debug export.
+// R22 (Task 6b): the special wicks (big / held-the-move) are also computed on bars inside the entry window while a setup is biased or
+// armed (wkNeed = st was 1 or 2 at the end of the previous bar, so the acceptance bar's signal bar also sees fresh wicks). RUNTIME RISK: the bw* / ht* loops look back up to bwLook / htmLook bars
+// with nested loops on each such bar; lower those lookbacks if the Strategy Tester times out. Zones mode of bwMode needs zonesNow (evalBar only).
+var bool wkNeed = false
+// From the sweep start (08:00 ET), not the entry start, so pre-window signal bars never read a stale (previous day) wick list.
+bool wkBar = evalBar or (wkNeed and todMin >= swStartH * 60 + swStartM and todMin <= entEndH * 60 + entEndM)
+if wkBar
+    wks.clear()
+
+array<Zone> zonesNow = evalBar ? buildZones(showTfY ? zY : na, zM, zW, zD) : array.new<Zone>()
+// Zones as the Playbook shows them (display toggles, overlap rule, newest OB per side).
+array<Zone> zShow = evalBar ? obLimit(buildZones(shown(zY, showTfY), shown(zM, showTfM), shown(zW, showTfW), shown(zD, showTfD))) : array.new<Zone>()
+
+
+// ───────── SHARED:VO / cf* (chart-TF VI, overlaps, FVGs; data only, drawn under "Show levels") ─────────
+type VO
+    float top
+    float bot
+    int   side   // current role: 1 support (bullish), -1 resistance (bearish)
+    bool  inv
+    int   kind   // 0 FVG, 1 VI, 6 OL
+    int   t
+
+voName(VO v) =>
+    (v.kind == 0 ? (v.inv ? "IFVG" : "FVG") : (v.inv ? "i" : "") + (v.kind == 1 ? "VI" : "OL")) + (v.side == 1 ? " ▲" : " ▼")
+
+voNew(int kind, int side, float top, float bot, int t0) =>
+    VO.new(top, bot, side, false, kind, t0)
+
+// One closed candle against one zone. Returns true when the zone must be removed.
+voStep(VO v, float c) =>
+    bool rm = false
+    bool broken = v.side == 1 ? c < v.bot : c > v.top
+    if broken
+        if v.inv
+            rm := true
+        else
+            v.inv  := true
+            v.side := -v.side
+    rm
+
+voRun(array<VO> arr, float c) =>
+    int n = arr.size()
+    if n > 0
+        for i = n - 1 to 0
+            VO v = arr.get(i)
+            if voStep(v, c)
+                arr.remove(i)
+    n
+
+voAdd(array<VO> arr, VO v) =>
+    arr.unshift(v)
+    if arr.size() > voKeep
+        arr.pop()
+    arr.size()
+
+// FVGs: same-type rule (user 2026-11-26): a new FVG deletes older FVGs it overlaps.
+cfAdd(array<VO> arr, VO v) =>
+    int n = arr.size()
+    if n > 0
+        for i = n - 1 to 0
+            VO o = arr.get(i)
+            if o.top >= v.bot and o.bot <= v.top
+                arr.remove(i)
+    arr.unshift(v)
+    if arr.size() > cfKeep
+        arr.pop()
+    arr.size()
+
+var array<VO> cfs = array.new<VO>()
+var array<VO> vis = array.new<VO>()
+var array<VO> ols = array.new<VO>()
+
+// Precomputed history (not inside the local block).
+float vO1 = open[1]
+float vC1 = close[1]
+float vH1 = high[1]
+float vL1 = low[1]
+float vO2 = open[2]
+float vC2 = close[2]
+float vH2 = high[2]
+float vL2 = low[2]
+float vH3 = high[3]
+float vL3 = low[3]
+int   vT1 = time[1]
+int   vT2 = time[2]
+// A pair that spans the daily halt or the weekend is the NDOG/NWOG, not a VI/OL (round 25).
+bool  vSF0 = session.isfirstbar
+bool  vSF1 = vSF0[1]
+
+if showVO and ctfOn and barstate.isconfirmed and not na(vH3)
+    // 1) Existing zones meet this candle's close (inversion / removal). New zones are added after.
+    voRun(vis, close)
+    voRun(ols, close)
+    // 2a) FVG with candle 1 = [2], candle 3 = this candle (wick to wick, drawn from candle 1).
+    if showCF
+        voRun(cfs, close)
+        if low > vH2
+            cfAdd(cfs, voNew(0, 1, low, vH2, vT2))
+        if high < vL2
+            cfAdd(cfs, voNew(0, -1, vL2, high, vT2))
+    // 2) Overlap between the previous candle (1) and this one (2).
+    if not vSF0 and vC1 > vO1 and close > open and open < vC1
+        voAdd(ols, voNew(6, 1, vC1, open, vT1))
+    if not vSF0 and vC1 < vO1 and close < open and open > vC1
+        voAdd(ols, voNew(6, -1, open, vC1, vT1))
+    // 3) VI between candles [2] and [1], one bar late, so the FVG on either side can be checked:
+    //    [3]-[2]-[1] (body gap 2-3) or [2]-[1]-[0] (body gap 1-2). Joined = part of that FVG, not drawn.
+    if not vSF1 and vC2 > vO2 and vC1 > vO1 and vO1 > vC2 and not (fvgBody and (vL1 > vH3 or low > vH2))
+        VO v = voNew(1, 1, vO1, vC2, vT2)
+        if not voStep(v, close)
+            voAdd(vis, v)
+    if not vSF1 and vC2 < vO2 and vC1 < vO1 and vO1 < vC2 and not (fvgBody and (vH1 < vL3 or high < vL2))
+        VO v = voNew(1, -1, vC2, vO1, vT2)
+        if not voStep(v, close)
+            voAdd(vis, v)
+
+
+// SHARED:bw* (big wicks; drawing replaced by the Wk result list; computed on the last bar and on export bars)
+float bwPH = ta.pivothigh(high, bwSwN, bwSwN)
+float bwPL = ta.pivotlow(low, bwSwN, bwSwN)
+var float bwSH  = na
+var int   bwSHb = na
+var float bwSL  = na
+var int   bwSLb = na
+if not na(bwPH)
+    bwSH  := bwPH
+    bwSHb := bar_index - bwSwN
+if not na(bwPL)
+    bwSL  := bwPL
+    bwSLb := bar_index - bwSwN
+bwState(int i, int side) =>
+    float tip  = side == 1 ? high[i] : low[i]
+    float base = side == 1 ? math.max(open[i], close[i]) : math.min(open[i], close[i])
+    int st = 0
+    if i > 0
+        for k = i - 1 to 0
+            if st == 0 and (side == 1 ? close[k] > tip : close[k] < tip)
+                st := 1
+            else if st == 1 and (side == 1 ? close[k] < base : close[k] > base)
+                st := 2
+                break
+    st
+if showBW and ctfOn and wkBar
+    float wTop = na
+    float wBot = na
+    int   n0   = math.min(bwLook, bar_index)
+    if bwMode == "Last swing high ↔ low (auto)"
+        if not na(bwSH) and not na(bwSL)
+            wTop := math.max(bwSH, bwSL)
+            wBot := math.min(bwSH, bwSL)
+            n0   := math.min(n0, bar_index - math.min(bwSHb, bwSLb))
+    else if bwMode == "Range you draw (price)"
+        if bwTop > 0 and bwBot > 0
+            wTop := math.max(bwTop, bwBot)
+            wBot := math.min(bwTop, bwBot)
+    else
+        for z in zonesNow
+            for p in levelsOf(z)
+                if p > close and (na(wTop) or p < wTop)
+                    wTop := p
+                if p < close and (na(wBot) or p > wBot)
+                    wBot := p
+    if not na(wTop) and not na(wBot)
+        int   bestU = -1
+        float sizeU = 0.0
+        int   bestD = -1
+        float sizeD = 0.0
+        for i = 0 to n0
+            if high[i] <= wTop and low[i] >= wBot
+                float uw = high[i] - math.max(open[i], close[i])
+                float dw = math.min(open[i], close[i]) - low[i]
+                bool okU = uw > sizeU and (not bwInv or bwState(i, 1) < 2)
+                bool okD = dw > sizeD and (not bwInv or bwState(i, -1) < 2)
+                if bwCnt
+                    if i < bwCntN
+                        okU := false
+                        okD := false
+                    else
+                        for j = 1 to bwCntN
+                            if high[i - j] - math.max(open[i - j], close[i - j]) >= uw or high[i + j] - math.max(open[i + j], close[i + j]) >= uw
+                                okU := false
+                            if math.min(open[i - j], close[i - j]) - low[i - j] >= dw or math.min(open[i + j], close[i + j]) - low[i + j] >= dw
+                                okD := false
+                if okU
+                    bestU := i
+                    sizeU := uw
+                if okD
+                    bestD := i
+                    sizeD := dw
+        if bestU >= 0
+            wks.push(Wk.new(time[bestU], high[bestU], math.max(open[bestU], close[bestU]), -1, "BW", bwInv and bwState(bestU, 1) == 1))
+        if bestD >= 0
+            wks.push(Wk.new(time[bestD], math.min(open[bestD], close[bestD]), low[bestD], 1, "BW", bwInv and bwState(bestD, -1) == 1))
+
+// SHARED:ht* (held-the-move wicks; drawing replaced by the Wk result list)
+if showHTM and ctfOn and wkBar and bar_index > 0  // bar 0: "n1 to 1" would count up 0→1 and read close[-1]
+    int n1 = math.min(htmLook, bar_index)
+    int   bestU = -1
+    int   holdU = 0
+    int   bestD = -1
+    int   holdD = 0
+    for i = n1 to 1
+        float bt = math.max(open[i], close[i])
+        float bb = math.min(open[i], close[i])
+        float hi = high[i]
+        float lo = low[i]
+        // Up-wick: holds until a close above its high, then it must not be closed back below its base.
+        if hi > bt
+            int  holds = 0
+            int  brk   = -1
+            for k = i - 1 to 0
+                if close[k] > hi
+                    brk := k
+                    break
+                if high[k] >= bt
+                    holds += 1
+            bool alive = brk >= 0
+            if alive and brk > 0
+                for m = brk - 1 to 0
+                    if close[m] < bt
+                        alive := false
+                        break
+            if alive and holds >= htmMin and holds >= holdU
+                bestU := i
+                holdU := holds
+        // Down-wick: the mirror.
+        if lo < bb
+            int  holds = 0
+            int  brk   = -1
+            for k = i - 1 to 0
+                if close[k] < lo
+                    brk := k
+                    break
+                if low[k] <= bb
+                    holds += 1
+            bool alive = brk >= 0
+            if alive and brk > 0
+                for m = brk - 1 to 0
+                    if close[m] > bb
+                        alive := false
+                        break
+            if alive and holds >= htmMin and holds >= holdD
+                bestD := i
+                holdD := holds
+    if bestU >= 0
+        wks.push(Wk.new(time[bestU], high[bestU], math.max(open[bestU], close[bestU]), -1, "HTM", true))
+    if bestD >= 0
+        wks.push(Wk.new(time[bestD], math.min(open[bestD], close[bestD]), low[bestD], 1, "HTM", true))
+
+// SHARED:CME range (the box is replaced by cmeHi / cmeLo / cmeDay; 30S data needed, chart 30S-15M)
+string cmeTf = showCME and timeframe.in_seconds() > 30 and timeframe.in_seconds() <= 900 ? "30S" : timeframe.period
+// Only the last N days of 30-second bars are loaded (Playbook memory fix): older days have no CME range. Raise "Keep the last N days" for a long replay.
+[cmH, cmL, cmT] = request.security_lower_tf(syminfo.tickerid, cmeTf, [high, low, time], calc_bars_count = 2800 * cmeKeep)
+var float cmeHi = na
+var float cmeLo = na
+var int   cmeDay = 0
+if showCME and timeframe.in_seconds() >= 30 and timeframe.in_seconds() <= 900 and cmT.size() > 0
+    int t930 = timestamp(NY, year(time, NY), month(time, NY), dayofmonth(time, NY), 9, 30, 0)
+    for k = 0 to cmT.size() - 1
+        if cmT.get(k) == t930
+            cmeHi := cmH.get(k)
+            cmeLo := cmL.get(k)
+            cmeDay := dayKey
+
+// Debug export: every wick in the strategy's list during the sweep-entry window, with the first and last bar it was there
+// (the replay must not use a wick the strategy no longer had, e.g. yesterday's).
+var int wkLogDay = 0
+var array<string> wkKey = array.new<string>()
+var array<int> wkFrom = array.new<int>()
+var array<int> wkTo = array.new<int>()
+if dbgExport
+    if dayKey != wkLogDay
+        wkKey.clear()
+        wkFrom.clear()
+        wkTo.clear()
+        wkLogDay := dayKey
+    if todMin >= swStartMin and todMin <= entEndMin
+        for w in wks
+            float wTip = w.side == 1 ? w.bot : w.top
+            float wBase = w.side == 1 ? w.top : w.bot
+            string wKd = w.kind == "HTM" ? "HTM" : (w.inv ? "INV" : "BIG")
+            string k = '{"tip":' + pxs(wTip) + ',"base":' + pxs(wBase) + ',"side":' + str.tostring(w.side) + ',"kind":"' + wKd + '","t":' + str.tostring(math.round(w.t / 1000))
+            int ix = wkKey.indexof(k)
+            if ix < 0
+                wkKey.push(k)
+                wkFrom.push(time)
+                wkTo.push(time)
+            else
+                wkTo.set(ix, time)
+
+// SHARED:lq* (liquidity; line / label drawing replaced by the LQ result list)
+lqHist(int n) =>
+    var array<float> hs = array.new<float>()
+    var array<float> ls = array.new<float>()
+    var array<int>   ts = array.new<int>()
+    if not na(high[1])
+        hs.push(high[1])
+        ls.push(low[1])
+        ts.push(time[1])
+        if hs.size() > n
+            hs.shift()
+            ls.shift()
+            ts.shift()
+    // Memory fix 2026-11-26: handed out on the last bar only (liquidity is drawn on the last bar).
+    array<float> oh = na
+    array<float> ol = na
+    array<int>   ot = na
+    // Task 6a: also handed out on HTF bars that open inside the sweep-start .. entry-end window (08:00-12:30 ET by default), not on every bar.
+    int tmNY = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+    if barstate.islast or dbgExport or (tmNY >= swStartH * 60 + swStartM and tmNY <= entEndH * 60 + entEndM and (na(time_close) or time_close >= timenow - snapDays * 86400000))
+        oh := hs.copy()
+        ol := ls.copy()
+        ot := ts.copy()
+    [oh, ol, ot, high, low]
+[q15H, q15L, q15T, q15fH, q15fL] = request.security(syminfo.tickerid, timeframe.in_seconds() <= 900 ? "15" : timeframe.period, lqHist(lqLook), lookahead = barmerge.lookahead_on)
+[q60H, q60L, q60T, q60fH, q60fL] = request.security(syminfo.tickerid, timeframe.in_seconds() <= 3600 ? "60" : timeframe.period, lqHist(lqLook), lookahead = barmerge.lookahead_on)
+
+// SHARED:lq - forming extreme from chart bars, no lookahead.
+// The tuple's forming-bar high / low (q60fH, q60fL, q15fH, q15fL) are the FULL range of the 1H / 15M bar under lookahead_on,
+// which on a historical bar includes the future. They are replaced by a running max / min of THIS chart's bars since the
+// current 1H / 15M bar opened (reset when a new 1H / 15M bar starts; bar boundaries via time(), same as the security bars).
+int  t60  = time("60")
+int  t15  = time("15")
+bool new60 = na(t60[1]) or t60 != t60[1]
+bool new15 = na(t15[1]) or t15 != t15[1]
+var float f60H = na
+var float f60L = na
+var float f15H = na
+var float f15L = na
+f60H := new60 or na(f60H) ? high : math.max(f60H, high)
+f60L := new60 or na(f60L) ? low : math.min(f60L, low)
+f15H := new15 or na(f15H) ? high : math.max(f15H, high)
+f15L := new15 or na(f15L) ? low : math.min(f15L, low)
+
+lqCalc(array<LQ> res, array<float> src, array<int> ts, float formX, int side, string tfTxt, array<float> seen) =>
+    int   n   = src.size()
+    float eqTol = lqTol * syminfo.mintick + syminfo.mintick * 0.01
+    if n >= 2
+        array<float> x = array.new<float>()
+        for v in src
+            x.push(side * v)
+        for j = 1 to n - 1
+            float xj = x.get(j)
+            float mx = na
+            for i = j - 1 to 0
+                float xi = x.get(i)
+                if not na(mx) and mx > xj + eqTol
+                    break
+                if math.abs(xi - xj) <= eqTol
+                    float lvl = math.max(xi, xj)
+                    bool  clean = na(mx) or mx <= lvl
+                    bool  dup = false
+                    for d in seen
+                        if math.abs(d - lvl) <= eqTol
+                            dup := true
+                    if clean and not dup
+                        seen.push(lvl)
+                        int sweepK = -1
+                        if j < n - 1
+                            for k = j + 1 to n - 1
+                                if x.get(k) > lvl
+                                    sweepK := k
+                                    break
+                        bool swept = sweepK >= 0 or formX > lvl
+                        float px = side * lvl
+                        if not swept or lqSwept
+                            res.push(LQ.new(px, side, tfTxt, swept, ts.get(i), sweepK >= 0 ? ts.get(sweepK) : na))
+                mx := na(mx) ? xi : math.max(mx, xi)
+    seen.size()
+lqSwingCalc(array<LQ> res, array<float> src, array<int> ts, float formX, int side, string tfTxt, array<float> seen) =>
+    int   n   = src.size()
+    float eqTol = lqTol * syminfo.mintick + syminfo.mintick * 0.01
+    if n >= 3
+        for j = 1 to n - 2
+            float lvl = side * src.get(j)
+            if lvl > side * src.get(j - 1) and lvl > side * src.get(j + 1)
+                bool swept = formX > lvl
+                if j < n - 2
+                    for k = j + 2 to n - 1
+                        if side * src.get(k) > lvl
+                            swept := true
+                            break
+                bool dup = false
+                for d in seen
+                    if math.abs(d - lvl) <= eqTol
+                        dup := true
+                if not swept and not dup
+                    seen.push(lvl)
+                    res.push(LQ.new(side * lvl, side, tfTxt + " swing", false, ts.get(j), na))
+    seen.size()
+
+var array<LQ> lqRes = array.new<LQ>()
+if evalBar
+    lqRes.clear()
+if showLQ and evalBar
+    array<float> seenH = array.new<float>()
+    array<float> seenL = array.new<float>()
+    if timeframe.in_seconds() <= 3600 and not na(q60H)
+        lqCalc(lqRes, q60H, q60T, f60H, 1, "1H", seenH)
+        lqCalc(lqRes, q60L, q60T, -f60L, -1, "1H", seenL)
+    if timeframe.in_seconds() <= 900 and not na(q15H)
+        lqCalc(lqRes, q15H, q15T, f15H, 1, "15M", seenH)
+        lqCalc(lqRes, q15L, q15T, -f15L, -1, "15M", seenL)
+    if lqSwing
+        if timeframe.in_seconds() <= 3600 and not na(q60H)
+            lqSwingCalc(lqRes, q60H, q60T, f60H, 1, "1H", seenH)
+            lqSwingCalc(lqRes, q60L, q60T, -f60L, -1, "1H", seenL)
+        if timeframe.in_seconds() <= 900 and not na(q15H)
+            lqSwingCalc(lqRes, q15H, q15T, f15H, 1, "15M", seenH)
+            lqSwingCalc(lqRes, q15L, q15T, -f15L, -1, "15M", seenL)
+
+// ───────── Show levels (default OFF): minimal drawing on the last bar ─────────
+var array<box>   shBx = array.new<box>()
+var array<line>  shLn = array.new<line>()
+var array<label> shLb = array.new<label>()
+if showLevels and barstate.islast
+    for b in shBx
+        b.delete()
+    for l in shLn
+        l.delete()
+    for lb in shLb
+        lb.delete()
+    shBx.clear()
+    shLn.clear()
+    shLb.clear()
+    for z in zShow
+        bool near = z.kind == 3 or na(dAtr) or (z.top >= close - nearATR * dAtr and z.bot <= close + nearATR * dAtr)
+        if near
+            color col = tfColor(z.tf)
+            if z.kind == 5
+                shLn.push(line.new(z.t, z.top, time, z.top, xloc.bar_time, extend.right, col, line.style_solid, 2))
+            else if z.kind == 3
+                float edge = z.side == 1 ? z.top : z.bot
+                shLn.push(line.new(z.t, edge, time, edge, xloc.bar_time, extend.right, col, line.style_solid, 2))
+                shLn.push(line.new(z.t, z.mid, time, z.mid, xloc.bar_time, extend.right, col, line.style_solid, 2))
+                if not na(z.op)
+                    shLn.push(line.new(z.t, z.op, time, z.op, xloc.bar_time, extend.right, col, line.style_solid, 2))
+            else
+                shBx.push(box.new(z.t, z.top, time, z.bot, col, 2, line.style_solid, extend.right, xloc.bar_time, color.new(col, 65)))
+            shLb.push(label.new(time, z.top, zTitle(z) + " (" + pxs(z.top) + ")", xloc.bar_time, yloc.price, color.new(color.black, 100), label.style_label_left, col, size.small))
+    for v in cfs
+        shBx.push(box.new(v.t, v.top, time, v.bot, tfC, 1, line.style_solid, extend.right, xloc.bar_time, color.new(tfC, 65), voName(v), size.tiny))
+    for v in vis
+        shBx.push(box.new(v.t, v.top, time, v.bot, tfC, 1, line.style_solid, extend.right, xloc.bar_time, color.new(tfC, 65), voName(v), size.tiny))
+    for v in ols
+        shBx.push(box.new(v.t, v.top, time, v.bot, tfC, 1, line.style_solid, extend.right, xloc.bar_time, color.new(tfC, 65), voName(v), size.tiny))
+    for w in wks
+        shBx.push(box.new(w.t, w.top, time, w.bot, tfC, 1, line.style_solid, extend.right, xloc.bar_time, color.new(tfC, 65), w.kind + (w.inv ? " inv" : ""), size.tiny))
+    for q in lqRes
+        if not q.swept
+            shLn.push(line.new(q.t0, q.px, time, q.px, xloc.bar_time, extend.right, colLQ, line.style_solid, 2))
+            shLb.push(label.new(time, q.px, "$$$LQ$$$ " + q.tf, xloc.bar_time, yloc.price, color.new(color.black, 100), label.style_label_left, colLQ, size.small))
+
+// ───────── Debug export: one label per day (first bar at / after 08:00 ET) ─────────
+// {"zones":[{top,bot,tf,kind,side}], "liquidity":[{price,side,tf}], "obs":[{top,bot,open,mt,side,gained,t}] (1M OBs, R32), "wicks":[{tip,base,side,kind,t}], "cme":[hi,lo] or null}
+// zones = M/W/D zones after the overlap rule within nearATR x daily ATR of price (OBs go to "obs"). liquidity = unswept only.
+// Chart-TF FVG / VI / OL are not exported (the replay rebuilds them from the bars). Label text max about 4096 chars:
+// each list has its own budget and is cut when full ("trunc":true).
+var string expPre = ""
+var string expHead = ""
+var string expTail = ""
+var string expCme = '"cme":null}'
+var bool   expObsDone = false
+var label  expLbl = na
+var bool   expCmeDone = false
+if expBar
+    string jZ = ""
+    string jO = ""
+    string jW = ""
+    bool jTr = false
+    for z in zShow
+        bool nearZ = z.kind == 3 or na(dAtr) or (z.top >= close - nearATR * dAtr and z.bot <= close + nearATR * dAtr)
+        // HTF OBs (kind 3) are not exported (R32): "obs" holds the 1M OBs Pine trades, filled below.
+        if nearZ and z.kind != 3
+            string it = '{"top":' + pxs(z.top) + ',"bot":' + pxs(z.bot) + ',"tf":"' + tfName(z.tf) + '","kind":"' + kindName(z.kind) + '","side":' + str.tostring(z.side) + '}'
+            if str.length(jZ) + str.length(it) < 1500
+                jZ += (jZ == "" ? "" : ",") + it
+            else
+                jTr := true
+    // R32: "obs" = the gained, still valid 1M OBs (obG) in the replay.py OB schema: top, bot, open, mt, side, gained, t (epoch seconds).
+    // OBs that form or are gained after this bar are not in the label.
+    for ob in obG
+        string it = '{"top":' + pxs(ob.top) + ',"bot":' + pxs(ob.bot) + ',"open":' + pxs(ob.op) + ',"mt":' + pxs(ob.mid) + ',"side":' + str.tostring(ob.side) + ',"gained":true,"t":' + str.tostring(math.round(ob.t / 1000)) + '}'
+        if str.length(jO) + str.length(it) < 700
+            jO += (jO == "" ? "" : ",") + it
+        else
+            jTr := true
+    for w in wks
+        // replay.py Wick schema: tip, base, side, kind (BIG / HTM / INV), t (epoch seconds)
+        float wTip = w.side == 1 ? w.bot : w.top
+        float wBase = w.side == 1 ? w.top : w.bot
+        string wKd = w.kind == "HTM" ? "HTM" : (w.inv ? "INV" : "BIG")
+        string it = '{"tip":' + pxs(wTip) + ',"base":' + pxs(wBase) + ',"side":' + str.tostring(w.side) + ',"kind":"' + wKd + '","t":' + str.tostring(math.round(w.t / 1000)) + '}'
+        if str.length(jW) + str.length(it) < 500
+            jW += (jW == "" ? "" : ",") + it
+        else
+            jTr := true
+    expHead := '{"day":' + str.tostring(dayKey) + ',"zones":[' + jZ + '],"liquidity":[%LQ%],"obs":['
+    expTail := '],"wicks":[' + jW + '],' + (jTr ? '"trunc":true,' : '')
+    expPre := expHead + jO + expTail
+    expCme := '"cme":null}'
+    expObsDone := false
+    expCmeDone := false
+    expLbl := label.new(bar_index, high, expPre + expCme, xloc.bar_index, yloc.price, color.new(color.gray, 50), label.style_label_down, color.white, size.tiny)
+// The opening CME range (9:30:00-9:30:30) is known later the same day: rewrite that day's label.
+if dbgExport and not expCmeDone and not na(expLbl) and cmeDay == dayKey and not na(cmeHi) and not expBar
+    expCme := '"cme":[' + pxs(cmeHi) + ',' + pxs(cmeLo) + ']}'
+    label.set_text(expLbl, expPre + expCme)
+    expCmeDone := true
+// At the end of the entry window (12:30 ET) rewrite the label once more with ALL 1M OBs gained that day (each with its t), so the
+// replay can gate them by t. Cut when the label is full ("obsTrunc":true).
+if dbgExport and not expObsDone and not na(expLbl) and expDay == dayKey and todMin >= entEndMin and not expBar
+    string jO2 = ""
+    bool trO = false
+    int room = 3900 - str.length(expHead) - str.length(expTail) - str.length(expCme) - 20
+    for ob in obDay
+        string it2 = '{"top":' + pxs(ob.top) + ',"bot":' + pxs(ob.bot) + ',"open":' + pxs(ob.op) + ',"mt":' + pxs(ob.mid) + ',"side":' + str.tostring(ob.side) + ',"gained":true,"t":' + str.tostring(math.round(ob.t / 1000)) + '}'
+        if str.length(jO2) + str.length(it2) + 1 < room
+            jO2 += (jO2 == "" ? "" : ",") + it2
+        else
+            trO := true
+    expPre := expHead + jO2 + expTail + (trO ? '"obsTrunc":true,' : '')
+    label.set_text(expLbl, expPre + expCme)
+    expObsDone := true
+
+// ───────── Debug table (last bar): M/W/D zone counts and the newest M bearish / bullish OB (month = candle time + 1 day: a full-session month opens 18:00 ET the day before the 1st) ─────────
+var table dbgT = table.new(position.top_right, 2, 6, border_width = 1)
+if barstate.islast
+    int nM = 0
+    int nW = 0
+    int nD = 0
+    string brTxt = "n/a"
+    string buTxt = "n/a"
+    bool gotBr = false
+    bool gotBu = false
+    for z in zShow
+        if z.tf == 3
+            nM += 1
+        else if z.tf == 2
+            nW += 1
+        else if z.tf == 1
+            nD += 1
+        if z.kind == 3 and z.tf == 3
+            if z.side == -1 and not gotBr
+                brTxt := str.format_time(z.t + 86400000, "MMM yyyy", "America/New_York") + ": " + "Low " + pxs(z.bot) + " / open " + pxs(z.op)
+                gotBr := true
+            if z.side == 1 and not gotBu
+                buTxt := str.format_time(z.t + 86400000, "MMM yyyy", "America/New_York") + ": H " + pxs(z.top) + " / open " + pxs(z.op)
+                gotBu := true
+    dbgT.cell(0, 0, "M5 Strat debug", text_color = color.white, bgcolor = color.new(color.black, 20), text_size = size.small)
+    dbgT.cell(1, 0, "", bgcolor = color.new(color.black, 20))
+    dbgT.cell(0, 1, "M zones", text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(1, 1, str.tostring(nM), text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(0, 2, "W zones", text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(1, 2, str.tostring(nW), text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(0, 3, "D zones", text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(1, 3, str.tostring(nD), text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(0, 4, "M Br OB", text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(1, 4, brTxt, text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(0, 5, "M Bull OB", text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+    dbgT.cell(1, 5, buTxt, text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.small)
+
+// ═════════ Task 6a: pillars 2-3 (daily zone snapshot, liquidity levels, sweep -> bias state machine) ═════════
+// Port of sim/m5sim/sweep.py, bias.py, aggr.py and the sweep / bias / reset part of sim/replay.py, made incremental (per bar,
+// no deep lookback loops). NO orders yet (Task 6b adds entries, stops, CME filter and strategy.entry / exit).
+// st: 0 idle, 1 swept (waiting for acceptance), 2 biased. side: +1 = low swept (long bias), -1 = high swept (short bias).
+p2(int n) =>
+    (n < 10 ? "0" : "") + str.tostring(n)
+// Entry gate (R25: New York time, not exchange time). Used by Task 6b; the 12:30 reset below uses todMin.
+int winEnd1 = entEndMin + 1   // session end is exclusive: +1 minute so the 12:30 bar is inside (replay allows <= 12:30)
+string winSess = p2(entStartH) + p2(entStartM) + "-" + p2(math.floor(winEnd1 / 60)) + p2(winEnd1 % 60)
+bool inWin = not na(time(timeframe.period, winSess, NY))
+
+// One tracked liquidity level (find_sweep state, advanced one bar at a time).
+type Lv
+    float px
+    int   side            // sweep side: +1 = a low is swept (long bias), -1 = a high is swept
+    int   phase   = 0     // 0 no trade-through yet, 1 trade-through seen (waiting for the reclaim), 2 done (fired or dead)
+    int   i0      = na    // bar_index of the first trade-through (t_first)
+    int   run     = 0     // consecutive bars beyond the level, counted from i0
+    bool  runOpen = false
+    bool  sfp     = false
+    int   t       = na    // bar time the level was added (debug export: the replay ignores it before this)
+
+// sweep.py find_sweep, incremental. Returns true on the bar the sweep is confirmed (first close >= 1 tick back, within
+// swReclaim bars of the first trade-through, and at most swMaxBeyond consecutive bars beyond). No lookahead.
+findSweep(Lv v) =>
+    bool fired = false
+    float tk = syminfo.mintick
+    bool wick = v.side == 1 ? low < v.px : high > v.px
+    bool recl = v.side == 1 ? close >= v.px + tk : close <= v.px - tk
+    if v.phase == 0 and wick
+        v.phase := 1
+        v.i0 := bar_index
+        v.run := 0
+        v.runOpen := true
+    if v.phase == 1
+        if v.runOpen
+            if wick
+                v.run += 1
+            else
+                v.runOpen := false
+        int ago = bar_index - v.i0
+        if ago >= swReclaim
+            v.phase := 2
+        else if recl
+            v.phase := 2
+            if v.run <= swMaxBeyond
+                v.sfp := ago == 0
+                fired := true
+    fired
+
+// sweep.py hold_failed for the current bar (earlier bars were checked on their own bars): a body close back beyond the level.
+holdFailed(int sd, float lvl) =>
+    sd == 1 ? close < lvl : close > lvl
+
+// bias.py point_ab: A = the edge price holds / reacts from, B = the opposite edge. Returns [A, B].
+pointAB(Zone z, int sd) =>
+    array<float> r = array.new<float>()
+    r.push(sd > 0 ? z.bot : z.top)
+    r.push(sd > 0 ? z.top : z.bot)
+    r
+
+// bias.py accepted ("whole" mode): the body is beyond the level by at least biasAccTk ticks. mt = mean-threshold level:
+// the candle closes in trade direction, closes >= acceptance beyond, and >= 50% of the body is beyond the level.
+accepted(float level, int sd, bool mt) =>
+    float tk = biasAccTk * syminfo.mintick
+    float lo = math.min(open, close)
+    float hi = math.max(open, close)
+    bool ok = false
+    if sd > 0
+        if not mt
+            ok := lo >= level + tk
+        else if close > open and close >= level + tk
+            ok := close - math.max(open, level) >= 0.5 * (hi - lo)
+    else
+        if not mt
+            ok := hi <= level - tk
+        else if close < open and close <= level - tk
+            ok := math.min(open, level) - close >= 0.5 * (hi - lo)
+    ok
+
+// bias.py htf_zone_for_sweep: the level is inside a zone or within 1 tick of an edge; several match -> nearest edge;
+// tie -> higher TF (12M > M > W > D).
+htfZoneForSweep(array<Zone> zs, float lv) =>
+    float tk = syminfo.mintick
+    Zone best = na
+    float bd = na
+    for z in zs
+        if z.bot - tk <= lv and lv <= z.top + tk
+            float d = math.min(math.abs(lv - z.top), math.abs(lv - z.bot))
+            if na(best) or d < bd or (d == bd and z.tf > best.tf)
+                best := z
+                bd := d
+    best
+
+// aggr.py aggressive: ok = at least 2 unfilled move FVGs and (a big body or intact structure or the first FVG unfilled).
+// Returns [ok, number of unfilled FVGs].
+aggressive(array<bool> tst, int bb, int ms) =>
+    int nOpen = 0
+    bool firstOpen = false
+    if tst.size() > 0
+        firstOpen := not tst.get(0)
+        for j = 0 to tst.size() - 1
+            if not tst.get(j)
+                nOpen += 1
+    [nOpen >= 2 and (bb >= agBigMin or ms == 0 or firstOpen), nOpen]
+
+// Adds a liquidity level to the day's tracker list unless the same side already tracks (within the equal-tolerance) that price.
+addLevel(array<Lv> arr, float px, int sd) =>
+    float eqTol = lqTol * syminfo.mintick + syminfo.mintick * 0.01
+    bool dup = false
+    for v in arr
+        if v.side == sd and math.abs(v.px - px) <= eqTol
+            dup := true
+    if not dup
+        arr.push(Lv.new(px, sd, t = time))
+
+// ───────── State ─────────
+var int    st       = 0
+var int    side     = 0
+var float  ptA      = na
+var float  ptB      = na
+var string sigKind  = na   // Task 6b
+var float  sigPx    = na   // Task 6b
+var float  sigStop  = na   // Task 6b
+var Zone   stZone   = na
+var float  swLevel  = na
+var bool   swSfp    = false
+var int    i0Bar    = na   // bar_index of the sweep's first trade-through (aggressiveness counts from here, R8)
+var int    cfBar    = na   // bar_index of the sweep confirmation
+var int    tAccept  = na   // time of the acceptance bar
+var int    accBar   = na   // bar_index of the acceptance bar (moved on a pre-window SKIP)
+var array<Zone> snapZ = array.new<Zone>()
+var array<Lv>   lvs   = array.new<Lv>()
+var array<LQ>   lqTmp = array.new<LQ>()
+var array<float> fvTop = array.new<float>()
+var array<float> fvBot = array.new<float>()
+var array<bool>  fvTst = array.new<bool>()
+var int   aggBB  = 0
+var int   aggMS  = 0
+var float aggRef = na
+
+string evTxt = ""
+evLine(string ev, string details) =>
+    str.format_time(time, "HH:mm", NY) + " ET  " + ev + (details == "" ? "" : "  " + details)
+
+// Diagnostics (controller, no-trade debugging): stage counters shown in the debug table.
+var int dgDays = 0
+var int dgZoneDays = 0
+var int dgZones = 0
+var int dgZs0 = 0
+var int dgLv = 0
+var int dgFire = 0
+var int dgZoneHit = 0
+var int dgBias = 0
+var int dgSig = 0
+var int dgHold2 = 0
+var int dgExp = 0
+var int dgRest = 0
+var int dgDays2 = 0
+var int dgPreWin = 0
+
+// ───────── R19: daily snapshot of the M / W / D (and 12M if shown) zones, first bar at / after 08:00 ET ─────────
+// Independent of "Debug export". Built once a day into a var array (not copied per bar).
+var int snapDay = 0
+bool snapBar = false
+if todMin >= swStartMin and todMin < 1020 and dayKey != snapDay
+    snapBar := true
+    snapDay := dayKey
+bool snapInRange = time >= timenow - snapDays * 86400000   // a day older than snapDays gets no zones at all (its HTF hand-outs are partial)
+if snapBar
+    array<Zone> zs0 = obLimit(buildZones(shown(zY, showTfY), shown(zM, showTfM), shown(zW, showTfW), shown(zD, showTfD)))
+    snapZ.clear()
+    for z in zs0
+        // same "near price" rule as the debug export (order blocks, kind 3, are skipped: the Python zone list has none, they go to the entries in 6b)
+        if snapInRange and z.kind != 3 and (na(dAtr) or (z.top >= close - nearATR * dAtr and z.bot <= close + nearATR * dAtr))
+            snapZ.push(z)
+    if snapInRange
+        dgDays += 1
+        dgZs0 += zs0.size()
+        dgZones += snapZ.size()
+        dgZoneDays += snapZ.size() > 0 ? 1 : 0
+    // new day: forget yesterday's levels and setup (a position still open keeps st == 4 until flat)
+    lvs.clear()
+    obDay.clear()
+    for ob in obG
+        obDay.push(ob)
+    if st != 4
+        st := 0
+        side := 0
+    fvTop.clear()
+    fvBot.clear()
+    fvTst.clear()
+
+// ───────── Task 7: M5 Stop engine state (SHARED:engine, ported from magic5_trailing_stop.pine 595-918, Aggressive method) ─────────
+// The M5 Stop mirrors prices with one fixed `dir`. Here the direction changes per trade, so every mirrored price is read through
+// eHi / eLo / eOp / eCl(d, bars back) with the trade's direction (never a mirrored series, whose history would use the wrong direction).
+// Omitted on purpose: the Conservative method, the live-candle guard (rtStop) and the near-level 15s alert (they only act on a live chart),
+// all plots and labels except the stop line below.
+eHi(int d, int i) =>
+    d == 1 ? high[i] : -low[i]
+eLo(int d, int i) =>
+    d == 1 ? low[i] : -high[i]
+eOp(int d, int i) =>
+    d * open[i]
+eCl(int d, int i) =>
+    d * close[i]
+
+float eTick = syminfo.mintick
+string eLtfUse = timeframe.in_seconds(eLtf) < timeframe.in_seconds() ? eLtf : timeframe.period
+[eIO, eIH, eIL, eIC] = request.security_lower_tf(syminfo.tickerid, eLtfUse, [open, high, low, close])
+float eAvgBody  = ta.sma(math.abs(close - open), eAvgLen)
+float eAvgRange = ta.sma(high - low, eAvgLen)
+float eHiN = ta.highest(high, eRangeLen)[1]
+float eLoN = ta.lowest(low, eRangeLen)[1]
+float ePhI = ta.pivothigh(high, ePhN, ePhN)
+float ePlI = ta.pivotlow(low, ePhN, ePhN)
+
+var bool  eIn        = false   // the engine is managing the open position
+var int   eDir       = 1
+var float eEntryPx   = na      // mirrored (long view)
+var float eStop0     = na
+var float eTrail     = na
+var int   eEntryBar  = na
+var float eEntryHi   = na
+var bool  eBeDone    = false
+var bool  eArmed     = false
+var bool  eFvFirst   = true
+var array<float> eFvTop = array.new<float>()
+var array<float> eFvBot = array.new<float>()
+// Per direction (index 0 long, 1 short), tracked on every bar so the state is the same as M5 Stop's when the trade starts.
+var array<float> ePriorHi = array.new<float>(2, na)
+var array<float> eWkTop   = array.new<float>(2, na)
+var array<float> eWkBase  = array.new<float>(2, na)
+var array<int>   eWkBar   = array.new<int>(2, na)
+var array<float> eWMid    = array.new<float>(2, na)
+var array<int>   eWMidBar = array.new<int>(2, na)
+var bool  testPend = false
+var bool  testDone = false
+var int   testBar  = na
+int   eWhy = 0   // stop-move code of this bar: 1 BE, 2 IR, 3 HTF retest, 4 big body, 5 LQ sweep, 6 OB gained, 7 wick close, 8 swing 3rd, 10 HTF test, 11 IR gap, 12 prior high, 13 lowest FVG, 14 FVG test, 15 wick 50%
+
+// ───────── Fills (Task 6b, fix 2: resting limit) ─────────
+// While st == 2 inside the entry window an "M5" order rests (a limit at the valid entry level nearest to price in the trade direction,
+// re-placed every bar; a MARKET order for the delayed HTF retest). A fill moves st 2 -> 4; flat again -> 0. Fills are counted
+// (closed + open trades) so a fill and its stop inside one bar are not missed.
+var bool   resting   = false
+var string restKind  = ""
+var string restWhy   = ""
+var float  restPx    = na
+var float  restStop  = na
+var float  restLvl   = na   // tick-in: the HTF level
+var float  restThr   = na   // FVG: the fill candle must close at / beyond this (long: >= gap low, short: <= gap high)
+var int    fillsBase = 0
+if ((resting and st == 2) or testPend) and strategy.closedtrades + strategy.opentrades > fillsBase
+    float fpx = strategy.opentrades > 0 ? strategy.opentrades.entry_price(strategy.opentrades - 1) : strategy.closedtrades.entry_price(strategy.closedtrades - 1)
+    bool holdsOk = true
+    if restKind == "HTF_TICKIN"
+        holdsOk := side * (open - restLvl) > 0 and side * (close - restLvl) > 0
+    else if restKind == "FVG"
+        holdsOk := side * (close - restThr) >= 0
+    float stF = restStop
+    if restKind == "HTF_TICKIN" and strategy.position_size != 0
+        // initial stop = 1 tick beyond the fill candle's wick (known at its close); the engine below owns it from here (R38)
+        stF := side > 0 ? low - syminfo.mintick : high + syminfo.mintick
+    string sideTxt = side > 0 ? "+1" : "-1"
+    if restKind != "TEST" and cmeDay == dayKey and not na(cmeHi) and not na(cmeLo) and close >= cmeLo and close <= cmeHi
+        // replay.py would drop this signal; a real order is filled, so it is kept (known Pine vs Python divergence)
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("RESET", "CME (filled, kept)")
+    else
+        dgSig += 1
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("SIGNAL", restKind + (holdsOk ? "" : " (filled, closed through)") + " side=" + sideTxt + " price=" + pxs(fpx) + " stop=" + pxs(stF) + " " + restWhy)
+        evTxt += "\n" + evLine("ARMED", restKind + " limit=" + pxs(fpx) + " stop=" + pxs(stF))
+    sigKind := restKind
+    sigPx := fpx
+    sigStop := stF
+    resting := false
+    testPend := false
+    st := strategy.position_size != 0 ? 4 : 0
+    if strategy.position_size != 0
+        // Engine start (M5 Stop fill block, lines 643-695): entry = the actual fill, stop0 = the setup's initial stop; replay this
+        // candle's sub-bars for a break-even / scratch on the fill candle. Same-bar exits by the initial stop are the tester's.
+        eDir := strategy.position_size > 0 ? 1 : -1   // from the position, not `side` (side can be reset at the sweep-start bar)
+        eIn := true
+        eBeDone := false
+        eFvFirst := true
+        eFvTop.clear()
+        eFvBot.clear()
+        float eEntry = side * fpx
+        float eStopI = side * stF
+        if eStopI >= eEntry
+            eStopI := eLo(side, 0) - eTick
+        eEntryPx := eEntry
+        eStop0 := eStopI
+        eTrail := eStopI
+        bool eHasF = eIO.size() > 0
+        array<float> fO = eHasF ? eIO : array.from(open)
+        array<float> fH = eHasF ? eIH : array.from(high)
+        array<float> fL = eHasF ? eIL : array.from(low)
+        array<float> fC = eHasF ? eIC : array.from(close)
+        bool eFilled = false
+        float eBeLvl = eEntry + beTicks * eTick
+        for k = 0 to fO.size() - 1
+            float eSo = side * fO.get(k)
+            float eSh = side == 1 ? fH.get(k) : -fL.get(k)
+            float eSl = side == 1 ? fL.get(k) : -fH.get(k)
+            float eSc = side * fC.get(k)
+            if not eFilled
+                bool gapThru = k == 0 and not na(close[1]) and (eCl(side, 1) - eEntry) * (eSo - eEntry) < 0
+                if (eSl <= eEntry and eSh >= eEntry) or gapThru
+                    eFilled := true
+                    // same sub-bar: the run beyond the entry counts only if price was moving THROUGH the entry; closed back at / through it = scratch
+                    if eUseBE and eSo <= eEntry and eSh >= eBeLvl and eEntry > eTrail
+                        eTrail := eEntry
+                        eBeDone := true
+                        eWhy := 1
+                        if eSc <= eEntry
+                            break
+            else
+                if eSl <= eTrail
+                    break
+                if eUseBE and not eBeDone and eSh >= eBeLvl and eEntry > eTrail
+                    eTrail := eEntry
+                    eBeDone := true
+                    eWhy := 1
+                    if eSc <= eEntry
+                        break
+        eEntryBar := bar_index
+        eEntryHi := eHi(side, 0)
+        eArmed := not eArmHi
+if st == 4 and strategy.position_size == 0
+    st := 0
+    eIn := false
+
+// ───────── Task 7: M5 Stop engine, every bar ─────────
+if strategy.position_size == 0
+    eIn := false
+// Test trade: the forced limit lives one bar. Not filled in that bar = cancelled (the fill block above already cleared testPend if it filled).
+if testPend and bar_index > testBar
+    strategy.cancel("M5")
+    strategy.cancel("M5x")
+    testPend := false
+
+// Per-direction tracking on every bar (M5 Stop's priorHi and big-wick state), then this bar's wick-closed flags for the trade direction.
+array<bool>  eWkClosed = array.new<bool>(2, false)
+array<float> eWkStopA  = array.new<float>(2, na)
+if not na(ePhI)
+    ePriorHi.set(0, ePhI)
+if not na(ePlI)
+    ePriorHi.set(1, -ePlI)
+for x = 0 to 1
+    int   wd = x == 0 ? 1 : -1
+    float wH = eHi(wd, 0)
+    float wO = eOp(wd, 0)
+    float wC = eCl(wd, 0)
+    if not na(eWkTop.get(x)) and bar_index - eWkBar.get(x) > eWickLife
+        eWkTop.set(x, na)
+    if not na(eWkTop.get(x)) and wC > eWkTop.get(x)
+        eWkClosed.set(x, true)
+        eWkStopA.set(x, eWkBase.get(x) - eTick)
+        eWMid.set(x, (eWkTop.get(x) + eWkBase.get(x)) / 2)
+        eWMidBar.set(x, bar_index)
+        eWkTop.set(x, na)
+    if wH - math.max(wO, wC) > eWickMult * eAvgRange[1]
+        eWkTop.set(x, wH)
+        eWkBase.set(x, math.max(wO, wC))
+        eWkBar.set(x, bar_index)
+
+array<Zone> eZones = eIn ? buildZones(showTfY ? zY : na, zM, zW, zD) : array.new<Zone>()
+// Probe (stop-path check 25 Nov, no behaviour change): level count and the level nearest this bar's low, for the Data Window.
+int   eDbgLvN  = 0
+float eDbgNear = na
+// Also while flat, within 3 h of the test-trade bar (the probe must work even if the test trade is already closed).
+bool eDbgFlat = tTestOn and strategy.position_size == 0 and math.abs(time - tTestTime) <= 3 * 3600000
+array<Zone> eDbgZ = eDbgFlat ? buildZones(showTfY ? zY : na, zM, zW, zD) : array.new<Zone>()
+if eDbgFlat
+    for z in eDbgZ
+        for p in levelsOf(z)
+            eDbgLvN += 1
+            if na(eDbgNear) or math.abs(p - low) < math.abs(eDbgNear - low)
+                eDbgNear := p
+
+if eIn and strategy.position_size != 0 and bar_index > eEntryBar
+    int   xi   = eDir == 1 ? 0 : 1
+    float eTol = eTolTk * eTick
+    float eH0 = eHi(eDir, 0)
+    float eL0 = eLo(eDir, 0)
+    float eO0 = eOp(eDir, 0)
+    float eC0 = eCl(eDir, 0)
+    float eH1 = eHi(eDir, 1)
+    float eH2 = eHi(eDir, 2)
+    float eL1 = eLo(eDir, 1)
+    float eC1 = eCl(eDir, 1)
+    bool  eIrGap = math.min(eOp(eDir, 1), eCl(eDir, 1)) > math.max(eOp(eDir, 2), eCl(eDir, 2))
+    float eFvgB = fvgBody and eIrGap ? math.max(eOp(eDir, 2), eCl(eDir, 2)) : eH2
+    float eFvgT = fvgBody and math.min(eO0, eC0) > math.max(eOp(eDir, 1), eCl(eDir, 1)) ? math.min(eO0, eC0) : eL0
+    float eBodyRef = eAvgBody[1]
+    float eRangeTop = eDir == 1 ? eHiN : -eLoN
+    // Mirrored HTF level prices
+    array<float> eLv = array.new<float>()
+    if eUseHTF
+        for z in eZones
+            for p in levelsOf(z)
+                eLv.push(eDir * p)
+    eDbgLvN := eLv.size()
+    for lvl in eLv
+        if na(eDbgNear) or math.abs(lvl - eL0) < math.abs(eDir * eDbgNear - eL0)
+            eDbgNear := eDir * lvl
+    // Chart order block: lowest down candle in the lookback; "fresh" = nothing traded above its high since.
+    float eObLo = na
+    float eObHi = na
+    int   eObAgo = na
+    for i = 1 to eObLen
+        if eCl(eDir, i) < eOp(eDir, i) and (na(eObLo) or eLo(eDir, i) < eObLo)
+            eObLo := eLo(eDir, i)
+            eObHi := eHi(eDir, i)
+            eObAgo := i
+    bool  eObFresh = not na(eObAgo)
+    float eLowSince = na
+    if eObFresh and eObAgo > 1
+        for j = 1 to eObAgo - 1
+            if eHi(eDir, j) > eObHi
+                eObFresh := false
+            eLowSince := na(eLowSince) ? eLo(eDir, j) : math.min(eLowSince, eLo(eDir, j))
+    // Sub-bars of this candle (falls back to the candle itself when no intrabar data)
+    bool eHasLtf = eIO.size() > 0
+    array<float> aO = eHasLtf ? eIO : array.from(open)
+    array<float> aH = eHasLtf ? eIH : array.from(high)
+    array<float> aL = eHasLtf ? eIL : array.from(low)
+    array<float> aC = eHasLtf ? eIC : array.from(close)
+    float eFo = na
+    float eFh = na
+    float eFl = na
+    float eFc = na
+    bool  eStopHit = false
+    for k = 0 to aO.size() - 1
+        float eSo = eDir * aO.get(k)
+        float eSh = eDir == 1 ? aH.get(k) : -aL.get(k)
+        float eSl = eDir == 1 ? aL.get(k) : -aH.get(k)
+        float eSc = eDir * aC.get(k)
+        if k == 0
+            eFo := eSo
+            eFh := eSh
+            eFl := eSl
+        // 1) Stop check with the stop as it stood before this sub-bar (the tester's exit order does the actual exit)
+        if eSl <= eTrail
+            eStopHit := true
+            break
+        // 2) Grow the forming candle
+        eFh := math.max(eFh, eSh)
+        eFl := math.min(eFl, eSl)
+        eFc := eSc
+        // 3) Intrabar triggers on the forming candle
+        float cand = eTrail
+        int   code = 0
+        if eUseBE and not eBeDone and eFh >= eEntryPx + beTicks * eTick
+            eBeDone := true
+            if eEntryPx > cand
+                cand := eEntryPx
+                code := 1
+        if not eArmed and eFh > eEntryHi
+            eArmed := true
+        float pHi = ePriorHi.get(xi)
+        if eArmed and eUsePH and not na(pHi) and eH1 <= pHi and eFh > pHi
+            float s = eFl - eTick
+            ePriorHi.set(xi, na)
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 12
+        if eArmed and eUseIR and eH1 > eH2 and eFl <= eH2 + eTol and eFl >= eH2 - eTol and eFh > eH1
+            float s = (eIrGap ? math.min(eL1, eFl) : eFl) - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := eIrGap ? 11 : 2
+        if eArmed and eUseHTF
+            for lvl in eLv
+                if eC1 > lvl and eFl <= lvl + eTol and eFl >= lvl - 4 * eTol and eFh > eH1 and eFc > lvl
+                    float s = eFl - eTick
+                    if s > cand and s <= eFc - eMinRoom * eTick
+                        cand := s
+                        code := 3
+        if eArmed and eUseBB and eFc - eFo > eBbMult * eBodyRef and eFh > eRangeTop
+            float s = eFl - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 4
+        if eArmed and eUseLQ and eFl < eL1 and eFc > eFo and eFc > eL1
+            float s = eFl - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 5
+        if eArmed and eUseOB and eObFresh and eFh > eObHi
+            // Refine uses CLOSED candles after the OB only; the forming candle's low is just the current price.
+            float lowAfter = na(eLowSince) ? eObLo : eLowSince
+            float s = (eObRefine ? math.max(lowAfter, eObLo) : eObLo) - eTick
+            if s > cand and s <= eFc - eMinRoom * eTick
+                cand := s
+                code := 6
+        if cand > eTrail
+            eTrail := cand
+            eWhy := code
+    // Close-based rules (the finished candle; on history the bar is always confirmed)
+    if not eStopHit
+        float cand = eTrail
+        int   code = 0
+        if eArmed
+            // Lowest FVG of the move: the first FVG after entry; later FVGs are tracked for tests.
+            bool fvNew = false
+            if eL0 > eH2
+                fvNew := true
+                // "the lowest FVG" is used up only when it is the move actually applied (M5 Stop fix 2026-11-26, NQ 25 Nov 9:53 entry)
+                if eUseFV and eFvFirst
+                    float s = eFvgB - eFvgOff * eTick
+                    if s > cand and s < eC0
+                        cand := s
+                        code := 13
+                eFvTop.unshift(eFvgT)
+                eFvBot.unshift(eFvgB)
+                if eFvTop.size() > 10
+                    eFvTop.pop()
+                    eFvBot.pop()
+            // FVG test and reject: trades into an open FVG, closes back above it. The FVG created on this bar is skipped.
+            int fvLast = fvNew ? 1 : 0
+            if eFvTop.size() > fvLast
+                for i = eFvTop.size() - 1 to fvLast
+                    float ft = eFvTop.get(i)
+                    float fb = eFvBot.get(i)
+                    if eL0 < fb
+                        eFvTop.remove(i)
+                        eFvBot.remove(i)
+                    else if eUseFT and eL0 <= ft and eC0 > ft and eL0 - eTick > cand and eL0 - eTick < eC0
+                        cand := eL0 - eTick
+                        code := 14
+            // Wick 50% retest after the wick was closed above.
+            float wMidV = eWMid.get(xi)
+            if eUseWM and not na(wMidV) and bar_index > eWMidBar.get(xi)
+                if bar_index - eWMidBar.get(xi) > eWickLife or eL0 < wMidV - 4 * eTol
+                    eWMid.set(xi, na)
+                else if eL0 <= wMidV + eTol and eC0 > wMidV and eL0 - eTick > cand and eL0 - eTick < eC0
+                    cand := eL0 - eTick
+                    code := 15
+                    eWMid.set(xi, na)
+            float wkStopV = eWkStopA.get(xi)
+            if eUseWK and eWkClosed.get(xi) and wkStopV > cand and wkStopV < eC0
+                cand := wkStopV
+                code := 7
+            if eUseSW and eH1 > eH2 and eH0 < eH1 and eL0 - eTick > cand and eL0 - eTick < eC0
+                cand := eL0 - eTick
+                code := 8
+            if eUseHTF
+                for lvl in eLv
+                    if eH0 >= lvl - eTol and eO0 < lvl and eL0 - eTick > cand and eL0 - eTick < eC0
+                        cand := eL0 - eTick
+                        code := 10
+        if cand > eTrail
+            eTrail := cand
+            eWhy := code
+            if code == 13
+                eFvFirst := false
+
+// The stop for the next bar. The tester fills it (gap through = at the next open); no stop move is made on the gap bar itself,
+// because the engine checks the stop before any trigger. A halt / weekend is just a gap between two bars.
+if eIn and strategy.position_size != 0
+    strategy.exit("M5x", "M5", stop = eDir * eTrail)
+plot(eIn and strategy.position_size != 0 ? eDir * eTrail : na, "M5 stop (engine)", color.red, 2, plot.style_steplinebr)
+plot(eWhy, "M5 stop move code", display = display.data_window)
+plot(eDbgFlat ? eDbgZ.size() : eZones.size(), "M5 dbg: engine HTF zones", display = display.data_window)
+plot(eDbgLvN, "M5 dbg: engine HTF levels", display = display.data_window)
+plot(eDbgNear, "M5 dbg: level nearest the low", display = display.data_window)
+
+// ───────── End of the entry window: an unfinished setup is dropped (labelled EXPIRE, not RESET: replay.py only emits RESET window when a signal falls after the window) ─────────
+if (st == 1 or st == 2) and todMin > entEndMin
+    if resting
+        strategy.cancel("M5")
+        strategy.cancel("M5x")
+        resting := false
+    dgExp += st == 2 ? 1 : 0
+    evTxt += (evTxt == "" ? "" : "\n") + evLine("EXPIRE", "window")
+    st := 0
+
+bool sweepWin = snapDay == dayKey and todMin >= swStartMin and todMin <= entEndMin
+
+// ───────── R20: 1H / 15M unswept equal highs / lows (lqCalc, no-lookahead forming extremes) ─────────
+// Choice: recomputed per new 15M bar (and on the snapshot bar) while st == 0, not per 1M bar; the levels found are appended
+// to the day's tracker list `lvs` (append-only, so a level keeps being tracked after price trades through it).
+if sweepWin and (snapBar or (new15 and st == 0))
+    lqTmp.clear()
+    array<float> sH = array.new<float>()
+    array<float> sL = array.new<float>()
+    if timeframe.in_seconds() <= 3600 and not na(q60H)
+        lqCalc(lqTmp, q60H, q60T, f60H, 1, "1H", sH)
+        lqCalc(lqTmp, q60L, q60T, -f60L, -1, "1H", sL)
+    if timeframe.in_seconds() <= 900 and not na(q15H)
+        lqCalc(lqTmp, q15H, q15T, f15H, 1, "15M", sH)
+        lqCalc(lqTmp, q15L, q15T, -f15L, -1, "15M", sL)
+    if lqSwing
+        if timeframe.in_seconds() <= 3600 and not na(q60H)
+            lqSwingCalc(lqTmp, q60H, q60T, f60H, 1, "1H", sH)
+            lqSwingCalc(lqTmp, q60L, q60T, -f60L, -1, "1H", sL)
+        if timeframe.in_seconds() <= 900 and not na(q15H)
+            lqSwingCalc(lqTmp, q15H, q15T, f15H, 1, "15M", sH)
+            lqSwingCalc(lqTmp, q15L, q15T, -f15L, -1, "15M", sL)
+    for q in lqTmp
+        if not q.swept
+            dgLv += 1
+            addLevel(lvs, q.px, -q.side)   // highs (LQ side 1) swept = short bias (-1); lows swept = long bias (+1)
+
+// Debug export to Pine Logs, once a day after the 12:30 label rewrite. Liquidity = the day's tracked levels (lvs, replay.py
+// schema); log only, the label has no room for it.
+var int expLogDay = 0
+if dbgExport and expObsDone and expDay == dayKey and expLogDay != dayKey
+    string jL = ""
+    for v in lvs
+        jL += (jL == "" ? "" : ",") + '{"level":' + pxs(v.px) + ',"side":' + str.tostring(v.side) + ',"t":' + str.tostring(math.round(v.t / 1000)) + '}'
+    // Log has no length limit: all OBs of the day (obDay, gain order), not the label's cut list.
+    string jOall = ""
+    for ob in obDay
+        jOall += (jOall == "" ? "" : ",") + '{"top":' + pxs(ob.top) + ',"bot":' + pxs(ob.bot) + ',"open":' + pxs(ob.op) + ',"mt":' + pxs(ob.mid) + ',"side":' + str.tostring(ob.side) + ',"gained":true,"t":' + str.tostring(math.round(ob.t / 1000)) + '}'
+    string jWall = ""
+    for [i, k] in wkKey
+        jWall += (jWall == "" ? "" : ",") + k + ',"from":' + str.tostring(math.round(wkFrom.get(i) / 1000)) + ',"to":' + str.tostring(math.round(wkTo.get(i) / 1000)) + '}'
+    log.info("M5EXPORT " + str.format_time(time, "yyyy-MM-dd", "America/New_York") + " " + str.replace(expHead + jOall + '],"wicks":[' + jWall + '],' + expCme, "%LQ%", jL))
+    expLogDay := dayKey
+
+// ───────── 1. New sweeps (replay step 1) ─────────
+bool newSetup = false
+if sweepWin
+    for v in lvs
+        if v.phase < 2 and findSweep(v)
+            Zone zn = htfZoneForSweep(snapZ, v.px)
+            dgFire += 1
+            dgZoneHit += na(zn) ? 0 : 1
+            bool sfpOk = not swReqSFP or v.sfp
+            if not na(zn) and sfpOk
+                // Review Focus 1: while in a trade (st 4) a new sweep changes nothing until flat.
+                bool sameSide = st != 0 and side == v.side
+                if not sameSide and st != 4
+                    if resting
+                        strategy.cancel("M5")
+                        strategy.cancel("M5x")
+                        resting := false
+                    if st != 0
+                        evTxt += (evTxt == "" ? "" : "\n") + evLine("RESET", "opposite sweep")
+                    st := 1
+                    side := v.side
+                    stZone := zn
+                    array<float> ab = pointAB(zn, v.side)
+                    ptA := ab.get(0)
+                    ptB := ab.get(1)
+                    swLevel := v.px
+                    swSfp := v.sfp
+                    i0Bar := v.i0
+                    cfBar := bar_index
+                    tAccept := na
+                    newSetup := true
+                    evTxt += (evTxt == "" ? "" : "\n") + evLine("SWEEP", "side=" + (v.side > 0 ? "+1" : "-1") + " level=" + pxs(v.px) + " sfp=" + (v.sfp ? "yes" : "no") + " zone=" + tfName(zn.tf) + " " + str.upper(kindName(zn.kind)) + " " + pxs(zn.bot) + "-" + pxs(zn.top))
+
+// ───────── 2/3. Hold test and acceptance (replay steps 2-3). Not on the confirmation bar itself. ─────────
+// P5: the hold test applies on every bar until ARMED (Task 6b arms); a body close back beyond the swept level cancels.
+if (st == 1 or st == 2) and bar_index > cfBar
+    if holdFailed(side, swLevel)
+        if resting
+            strategy.cancel("M5")
+            strategy.cancel("M5x")
+            resting := false
+        dgHold2 += st == 2 ? 1 : 0
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("RESET", "hold-test")
+        st := 0
+    else if st == 1 and accepted(ptA, side, false)
+        dgBias += 1
+        dgPreWin += todMin < entStartMin ? 1 : 0
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("BIAS", "side=" + (side > 0 ? "+1" : "-1") + " A=" + pxs(ptA) + " B=" + pxs(ptB))
+        st := 2
+        tAccept := time
+        accBar := bar_index
+
+// ───────── Aggressiveness (aggr.py), accumulated incrementally from the sweep's first bar (R8) ─────────
+// avgBody[k + 1] = the average body of the agBigLen bars before bar [k].
+float avgBody = ta.sma(math.abs(close - open), agBigLen)
+max_bars_back(avgBody, 10)
+if newSetup
+    fvTop.clear()
+    fvBot.clear()
+    fvTst.clear()
+    aggBB := 0
+    aggMS := 0
+    aggRef := na
+if st == 1 or st == 2
+    // On the bar a setup starts, catch up over the 1-3 bars since the first trade-through (offsets i0 .. now), else just this bar.
+    int kFrom = newSetup ? bar_index - i0Bar : 0
+    bool lg = side > 0
+    for k = kFrom to 0
+        int idx = bar_index - k
+        // 1) test existing gaps (a gap's own creation bar never tests it), then add a new wick-to-wick FVG
+        if fvTop.size() > 0
+            for j = 0 to fvTop.size() - 1
+                if not fvTst.get(j)
+                    if lg ? low[k] <= fvTop.get(j) : high[k] >= fvBot.get(j)
+                        fvTst.set(j, true)
+        if idx - 2 >= i0Bar
+            if lg and low[k] > high[k + 2]
+                fvTop.push(low[k])
+                fvBot.push(high[k + 2])
+                fvTst.push(false)
+            else if not lg and high[k] < low[k + 2]
+                fvTop.push(low[k + 2])
+                fvBot.push(high[k])
+                fvTst.push(false)
+        // 2) big body in trend direction vs the average body of the agBigLen bars before
+        float avgPrev = avgBody[k + 1]
+        if idx >= agBigLen and not na(avgPrev) and (lg ? close[k] > open[k] : close[k] < open[k])
+            if math.abs(close[k] - open[k]) > agBigMult * avgPrev
+                aggBB += 1
+        // 3) structure
+        if lg
+            if not na(aggRef) and low[k] < aggRef
+                aggMS += 1
+            if close[k] > open[k]
+                aggRef := na(aggRef) ? low[k] : math.max(aggRef, low[k])
+        else
+            if not na(aggRef) and high[k] > aggRef
+                aggMS += 1
+            if close[k] < open[k]
+                aggRef := na(aggRef) ? high[k] : math.min(aggRef, high[k])
+[aggOk, aggFvgOpen] = aggressive(fvTst, aggBB, aggMS)   // read by Task 6b (st == 2 only is meaningful)
+
+// ═════════ Task 6b: pillar 4 (entry signals, port of sim/m5sim/entries.py next_signal) and orders ═════════
+// st: 0 idle, 1 swept, 2 biased, 3 armed (limit entry working), 4 in trade. Every state is incremental (var), no history rescans except the
+// sweep-start catch-up. Signals are only looked for while st == 2 on bars after the acceptance bar (accBar), like replay.py.
+type Fv
+    float lo
+    float hi
+    float mid
+    float stp          // 1 tick beyond candle 1 (the FVG's first candle)
+    int   sd           // +1 bullish FVG, -1 bearish
+    int   bar          // bar_index of the bar that completed it
+    bool  dead = false
+
+// ───────── SHARED:ob-1m (scan() swing-leg order blocks on the chart bars; candle "1" = the current closed bar) ─────────
+// Bullish OB = the lowest-closing down-close candle since the last confirmed 3-candle swing high; bearish = mirror. A candidate becomes
+// gained when a later bar trades beyond it (bull: high above its top); it is dropped when a bar closes through its far side.
+var Zone ob1Bull = na
+var Zone ob1Bear = na
+var bool ob1BullDone = false
+var bool ob1BearDone = false
+var float lgMinC = na
+var float lgMaxC = na
+float hiC1 = ta.highest(close, obLook)[1]
+float loC1 = ta.lowest(close, obLook)[1]
+
+// ───────── Entry state ─────────
+var int   lvStA   = 0       // retest level A: 0 unseen, 1 gained, 2 dead
+var int   lvStH   = 0       // retest level 0.5 of the PDR
+var float pendA   = na      // delayed retest: stop (beyond the piercing bar) set by the previous bar, else na
+var float pendH   = na
+var array<Fv> fvPool = array.new<Fv>()   // alive 1M FVGs, newest first
+var array<float> rbF = array.new<float>(5, na)
+var array<string> rbS = array.new<string>(1, "")
+var array<string> sgKinds = array.from("HTF_TICKIN", "HTF_RETEST_DELAYED", "OB_OPEN", "OB_MT", "FVG", "WICK", "VI_AGGR")
+var array<float>  sgPx    = array.new<float>(7, na)
+var array<float>  sgStp   = array.new<float>(7, na)
+var array<string> sgWhy   = array.new<string>(7, "")
+
+// Candidate setter: first writer wins per kind (replay.py "not in sigs").
+setCand(int k, float px, float stp, string why) =>
+    if na(sgPx.get(k))
+        sgPx.set(k, px)
+        sgStp.set(k, stp)
+        sgWhy.set(k, why)
+
+// entries.py _Level.update: gained once a whole body is beyond it (A: force-gained on the acceptance bar), dead on a close back through it.
+updLevel(int stt, float lvl, int sd, bool force) =>
+    int r = stt
+    if stt == 1 and sd * (close - lvl) < 0
+        r := 2
+    else if stt == 0 and (force or accepted(lvl, sd, false))
+        r := 1
+    r
+
+if newSetup
+    lvStA := 0
+    lvStH := 0
+    pendA := na
+    pendH := na
+
+float tkE = syminfo.mintick
+float levA = ptA
+float levH = ptA + 0.5 * (ptB - ptA)
+bool sigBar = st == 2 and not na(accBar) and bar_index > accBar
+bool inRestWin = todMin + 1 >= entStartMin and todMin < entEndMin   // the order placed at this close works on the NEXT bar
+float newPendA = na
+float newPendH = na
+bool fvNow = false     // a 1M FVG in the setup direction completes on this bar
+if bar_index >= 2
+    fvNow := side > 0 ? high[2] < low : low[2] > high
+
+// ───────── 1. Candidates for this bar (statuses and pools are those of the previous bar, as in the replay loop) ─────────
+if sigBar
+    for k = 0 to 6
+        sgPx.set(k, na)
+        sgStp.set(k, na)
+        sgWhy.set(k, "")
+    // HTF retests: only Point A and the 0.5 of the PDR
+    for q = 0 to 1
+        float lvl = q == 0 ? levA : levH
+        int   stt = q == 0 ? lvStA : lvStH
+        float prevP = q == 0 ? pendA : pendH
+        string nm = q == 0 ? "A" : "0.5"
+        if stt == 1
+            bool tickShape = side * (open - lvl) > 0 and side * (close - lvl) > 0 and (side > 0 ? low <= lvl - tkE : high >= lvl + tkE)
+            bool touched = side > 0 ? low <= lvl : high >= lvl
+            if entHtfTickIn and tickShape
+                setCand(0, lvl - side * tkE, side > 0 ? low - tkE : high + tkE, "HTF tick-in at " + nm + "; stop beyond the entry candle's wick")
+            if touched and not tickShape and side * (close - lvl) >= 0
+                float pnd = side > 0 ? low - tkE : high + tkE
+                if q == 0
+                    newPendA := pnd
+                else
+                    newPendH := pnd
+        if entHtfDelay and not na(prevP) and stt != 2
+            setCand(1, open, prevP, "HTF retest delayed at " + nm + "; entry at next open, stop beyond the test of the level")
+    // Gained 1M OBs in the trade direction (valid while no earlier bar closed through the far side: pruned below)
+    for ob in obG
+        if ob.side == side
+            float obStop = side > 0 ? ob.bot - tkE : ob.top + tkE
+            if entObOpen
+                setCand(2, ob.op, obStop, "Gained OB open; stop 1 tick beyond the OB")
+            if entObMT
+                setCand(3, ob.mid, obStop, "Gained OB MT; stop 1 tick beyond the OB")
+    // 1M FVG 0.5, first touch
+    if entFvgHalf
+        if fvNow
+            float flo = side > 0 ? high[2] : high
+            float fhi = side > 0 ? low : low[2]
+            setCand(4, (flo + fhi) / 2, side > 0 ? low[2] - tkE : high[2] + tkE, "FVG 0.5 first touch; stop beyond candle 1")
+        else
+            for v in fvPool    // newest first; first valid hit wins
+                if v.sd == side and v.bar <= accBar and v.bar < bar_index and not v.dead and na(sgPx.get(4))
+                    bool hit = side > 0 ? (low <= v.mid and close >= v.lo) : (high >= v.mid and close <= v.hi)
+                    if hit
+                        setCand(4, v.mid, v.stp, "FVG 0.5 first touch; stop beyond candle 1")
+    // Special wicks (list order, first match wins). Kinds: BW -> BIG (INV when inverted), HTM -> HTM.
+    if entWick50
+        for w in wks
+            if w.side == side and na(sgPx.get(5))
+                string wkKind = w.kind == "HTM" ? "HTM" : (w.inv ? "INV" : "BIG")
+                float tip = side > 0 ? w.bot : w.top
+                float base = side > 0 ? w.top : w.bot
+                setCand(5, (tip + base) / 2, side > 0 ? tip - tkE : tip + tkE, wkKind + " wick 0.5; stop 1 tick beyond the wick tip")
+    // Aggressive VI: previous bar and this bar both in the trade direction with a body gap
+    if entVIAggr and aggOk and aggFvgOpen >= 1 and bar_index >= 1
+        bool c1Dir = side > 0 ? close[1] > open[1] : close[1] < open[1]
+        bool c2Dir = side > 0 ? close > open : close < open
+        bool gapV = side > 0 ? open > close[1] : open < close[1]
+        if c1Dir and c2Dir and gapV
+            setCand(6, (close[1] + open) / 2, side > 0 ? low - tkE : high + tkE, "Aggressive VI 0.5; stop beyond candle 2 wick")
+
+// ───────── 2. Retest level lifecycle (every bar from the sweep confirmation; A is force-gained on the acceptance bar) ─────────
+if (st == 1 or st == 2) and bar_index >= cfBar
+    lvStA := updLevel(lvStA, levA, side, not na(accBar) and bar_index == accBar)
+    lvStH := updLevel(lvStH, levH, side, false)
+pendA := sigBar ? newPendA : na
+pendH := sigBar ? newPendH : na
+
+// ───────── 3. FVG pool: kill touched / closed-through gaps (after the signal check), then add a gap completed on this bar ─────────
+if fvPool.size() > 0
+    for j = fvPool.size() - 1 to 0
+        Fv v = fvPool.get(j)
+        if v.bar < bar_index
+            if v.sd > 0 ? (close < v.lo or low <= v.mid) : (close > v.hi or high >= v.mid)
+                fvPool.remove(j)
+if bar_index >= 2
+    if high[2] < low
+        fvPool.unshift(Fv.new(high[2], low, (high[2] + low) / 2, low[2] - tkE, 1, bar_index))
+    else if low[2] > high
+        fvPool.unshift(Fv.new(high, low[2], (high + low[2]) / 2, high[2] + tkE, -1, bar_index))
+    while fvPool.size() > fvKeep
+        fvPool.pop()
+
+// ───────── 4. SHARED:ob-1m detection (after the signal check: an OB gained on this bar is usable from the next bar) ─────────
+if bar_index >= 3
+    if not na(ob1Bear) and not ob1BearDone and low < ob1Bear.bot
+        obG.unshift(ob1Bear.copy())
+        obDay.push(ob1Bear.copy())
+        ob1BearDone := true
+    if not na(ob1Bull) and not ob1BullDone and high > ob1Bull.top
+        obG.unshift(ob1Bull.copy())
+        obDay.push(ob1Bull.copy())
+        ob1BullDone := true
+    if high[1] > high[2] and high[1] > high
+        lgMinC := math.min(close[1], close)
+    else
+        lgMinC := na(lgMinC) ? close : math.min(lgMinC, close)
+    if low[1] < low[2] and low[1] < low
+        lgMaxC := math.max(close[1], close)
+    else
+        lgMaxC := na(lgMaxC) ? close : math.max(lgMaxC, close)
+    float bearRef = obRange == "Swing leg" ? lgMaxC : hiC1
+    float bullRef = obRange == "Swing leg" ? lgMinC : loC1
+    if close > open and close >= bearRef
+        ob1Bear := Zone.new(high, low, (high + low) / 2, 3, time, 0, open, -1)
+        ob1BearDone := false
+    if close < open and close <= bullRef
+        ob1Bull := Zone.new(high, low, (high + low) / 2, 3, time, 0, open, 1)
+        ob1BullDone := false
+    // removal: a close through the far side (candidates and gained)
+    if not na(ob1Bull) and close < ob1Bull.bot
+        ob1Bull := na
+    if not na(ob1Bear) and close > ob1Bear.top
+        ob1Bear := na
+    if obG.size() > 0
+        for j = obG.size() - 1 to 0
+            Zone ob = obG.get(j)
+            if ob.side > 0 ? close < ob.bot : close > ob.top
+                obG.remove(j)
+    while obG.size() > obKeep
+        obG.pop()
+
+// ───────── 5a. Pre-window: replay.py SKIP (a signal before the entry window is not taken; later bars count from now on) ─────────
+if sigBar and todMin < entStartMin
+    int pk0 = -1
+    for k = 0 to 6
+        if pk0 < 0 and not na(sgPx.get(k))
+            pk0 := k
+    if pk0 >= 0
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("SKIP", "pre-window " + sgKinds.get(pk0))
+        tAccept := time
+        accBar := bar_index
+        pendA := na
+        pendH := na
+
+// R33: inside the opening CME range = no trade: nothing is placed or left resting while the last close is inside [cmeLo, cmeHi].
+bool cmeIn = cmeDay == dayKey and not na(cmeHi) and not na(cmeLo) and close >= cmeLo and close <= cmeHi
+if st == 2 and cmeIn and resting and restKind != "HTF_RETEST_DELAYED"
+    strategy.cancel("M5")
+    strategy.cancel("M5x")
+    resting := false
+
+// ───────── 5b. Delayed HTF retest: enter at MARKET once the retest completes at this bar's close (fills at the next open) ─────────
+bool mktDel = false
+if st == 2 and sigBar and entHtfDelay and inRestWin and not cmeIn and not (resting and restKind == "HTF_RETEST_DELAYED")
+    float pn = not na(newPendA) ? newPendA : newPendH
+    if not na(pn)
+        strategy.entry("M5", side > 0 ? strategy.long : strategy.short)
+        strategy.exit("M5x", "M5", stop = pn)
+        resting := true
+        restKind := "HTF_RETEST_DELAYED"
+        restWhy := "HTF retest delayed at " + (not na(newPendA) ? "A" : "0.5") + "; entry at next open, stop beyond the test of the level"
+        restPx := na
+        restStop := pn
+        restLvl := na
+        restThr := na
+        fillsBase := strategy.closedtrades + strategy.opentrades
+        mktDel := true
+
+// ───────── 5c. Resting limit at the nearest valid entry level (same candidate set and toggles as 1.; R17 first touch) ─────────
+// consider() keeps the candidate nearest to the close on the trade side (long: the highest price below the close; short: mirror);
+// earlier kinds win ties. Stops are the entries.py stops; for tick-in the provisional stop is 2 ticks beyond the level until the fill candle closes.
+consider(int k, float px, float stp, string why, float lvl, float thr) =>
+    float cur = rbF.get(0)
+    bool okSide = side > 0 ? px < close : px > close
+    bool nearer = na(cur) or (side > 0 ? px > cur : px < cur)
+    if okSide and nearer
+        rbF.set(0, px)
+        rbF.set(1, stp)
+        rbF.set(2, lvl)
+        rbF.set(3, thr)
+        rbF.set(4, k)
+        rbS.set(0, why)
+    okSide
+
+// N2: nothing rests past the entry window: the limit placed at the last in-window close is cancelled at the 12:30 close, so no fill on a later bar.
+if st == 2 and resting and todMin >= entEndMin and restKind != "HTF_RETEST_DELAYED"
+    strategy.cancel("M5")
+    strategy.cancel("M5x")
+    resting := false
+if st == 2 and inRestWin and not cmeIn and not mktDel and not (resting and restKind == "HTF_RETEST_DELAYED")
+    rbF.fill(na)
+    rbS.set(0, "")
+    if entHtfTickIn
+        for q = 0 to 1
+            float lvl = q == 0 ? levA : levH
+            int   stt = q == 0 ? lvStA : lvStH
+            if stt == 1
+                consider(0, lvl - side * tkE, lvl - tiTicks * side * tkE, "HTF tick-in at " + (q == 0 ? "A" : "0.5") + "; stop beyond the entry candle's wick", lvl, na)
+    for ob in obG
+        if ob.side == side
+            float obStop = side > 0 ? ob.bot - tkE : ob.top + tkE
+            if entObOpen
+                consider(2, ob.op, obStop, "Gained OB open; stop 1 tick beyond the OB", na, na)
+            if entObMT
+                consider(3, ob.mid, obStop, "Gained OB MT; stop 1 tick beyond the OB", na, na)
+    if entFvgHalf
+        for v in fvPool
+            if v.sd == side
+                consider(4, v.mid, v.stp, "FVG 0.5 first touch; stop beyond candle 1", na, side > 0 ? v.lo : v.hi)
+    if entWick50
+        bool gotW = false
+        for w in wks
+            if w.side == side and not gotW
+                gotW := true
+                string wkKind = w.kind == "HTM" ? "HTM" : (w.inv ? "INV" : "BIG")
+                float tip = side > 0 ? w.bot : w.top
+                float base = side > 0 ? w.top : w.bot
+                consider(5, (tip + base) / 2, side > 0 ? tip - tkE : tip + tkE, wkKind + " wick 0.5; stop 1 tick beyond the wick tip", na, na)
+    if entVIAggr and aggOk and aggFvgOpen >= 1 and bar_index >= 1
+        bool c1D = side > 0 ? close[1] > open[1] : close[1] < open[1]
+        bool c2D = side > 0 ? close > open : close < open
+        bool gapW = side > 0 ? open > close[1] : open < close[1]
+        if c1D and c2D and gapW
+            consider(6, (close[1] + open) / 2, side > 0 ? low - tkE : high + tkE, "Aggressive VI 0.5; stop beyond candle 2 wick", na, na)
+    if not na(rbF.get(0))
+        // R23: strategy.entry with the same id replaces the working limit, so this re-places it every bar.
+        // R31 / R38: the fill candle's stop / break-even order is decided by the engine's fill block (section "Task 7" above).
+        dgRest += 1
+        strategy.entry("M5", side > 0 ? strategy.long : strategy.short, limit = rbF.get(0))
+        strategy.exit("M5x", "M5", stop = rbF.get(1))
+        resting := true
+        restKind := sgKinds.get(math.round(rbF.get(4)))
+        restWhy := rbS.get(0)
+        restPx := rbF.get(0)
+        restStop := rbF.get(1)
+        restLvl := rbF.get(2)
+        restThr := rbF.get(3)
+        fillsBase := strategy.closedtrades + strategy.opentrades
+    else if resting
+        strategy.cancel("M5")
+        strategy.cancel("M5x")
+        resting := false
+
+// ───────── Task 7, Step 2: test trade (verification only) ─────────
+// Placed at the close of the bar BEFORE the test bar (time_close of that bar = the test time), so it can fill inside the test bar.
+if tTestOn and not testDone and not testPend and strategy.position_size == 0 and time < tTestTime and time_close >= tTestTime
+    testDone := true
+    if resting
+        strategy.cancel("M5")
+        strategy.cancel("M5x")
+        resting := false
+    if st == 1 or st == 2
+        evTxt += (evTxt == "" ? "" : "\n") + evLine("RESET", "test trade")
+        st := 0
+    side := tTestStop < tTestPx ? 1 : -1
+    strategy.entry("M5", side > 0 ? strategy.long : strategy.short, limit = tTestPx)
+    strategy.exit("M5x", "M5", stop = tTestStop)
+    testPend := true
+    testBar := bar_index
+    restKind := "TEST"
+    restWhy := "test trade (verification only)"
+    restPx := tTestPx
+    restStop := tTestStop
+    restLvl := na
+    restThr := na
+    fillsBase := strategy.closedtrades + strategy.opentrades
+
+wkNeed := st == 1 or st == 2
+
+// ───────── R24: event labels (date-range debug input; events on one bar merge into one label) ─────────
+if evOn and evTxt != "" and time >= timenow - evDays * 86400000
+    label.new(bar_index, high, evTxt, xloc.bar_index, yloc.price, col1, label.style_label_down, color.black, size.tiny)
+
+// One-time warning: the rules run on RTH (user rule 2026-11-26): HTF candle opens, liquidity and sweeps come from RTH bars.
+// Detected from the bars themselves (syminfo.session misreported an RTH chart): any intraday bar before 09:30 or from 16:15 ET = ETH (the NQ RTH chart runs to 16:15).
+var label sessWarn = na
+var bool sawEth = false
+if timeframe.isintraday and (todMin < 570 or todMin >= 1020)
+    sawEth := true
+if barstate.islast and sawEth and na(sessWarn)
+    sessWarn := label.new(bar_index, low, "Magic 5 Strategy: chart is on ETH. The rules use RTH: switch the chart to RTH (regular hours).", xloc.bar_index, yloc.price, color.red, label.style_label_up, color.white, size.small)
+// One-time warning: the sweep / reclaim / hold rules are defined on 1M closes.
+var label tfWarn = na
+if barstate.islast and timeframe.period != "1" and na(tfWarn)
+    tfWarn := label.new(bar_index, high, "Magic 5 Strategy: use the 1M chart (timeframe is " + timeframe.period + ")", xloc.bar_index, yloc.price, color.red, label.style_label_down, color.white, size.small)
+
+// Diagnostics table (bottom right): counts since the first bar (days limited by snapDays).
+var table dgT = table.new(position.bottom_left, 2, 14, border_width = 1)
+if barstate.islast
+    array<string> nm = array.from("M5 diag", "Days (in snapDays)", "Raw zones / day sum", "Near zones sum", "Days with near zones", "Liquidity levels added", "Sweeps fired (any)", "Sweeps at HTF zone", "BIAS", "SIGNAL", "BIAS before 09:30", "BIAS then hold-test reset", "BIAS then 12:30 expire", "Bars with a resting order")
+    array<string> vl = array.from("", str.tostring(dgDays), str.tostring(dgZs0), str.tostring(dgZones), str.tostring(dgZoneDays), str.tostring(dgLv), str.tostring(dgFire), str.tostring(dgZoneHit), str.tostring(dgBias), str.tostring(dgSig), str.tostring(dgPreWin), str.tostring(dgHold2), str.tostring(dgExp), str.tostring(dgRest))
+    for i = 0 to 13
+        dgT.cell(0, i, nm.get(i), text_color = color.white, bgcolor = color.new(color.black, 30), text_size = size.small)
+        dgT.cell(1, i, vl.get(i), text_color = color.white, bgcolor = color.new(color.black, 30), text_size = size.small)
+
+
+// Hasa: always flat at 16:52 ET (before the 17:00 futures halt); a working order or setup is dropped.
+flatH = input.int(16, "Flat at hour / minute (ET)", minval = 0, maxval = 23, inline = "fl", group = gEn)
+flatM = input.int(52, "", minval = 0, maxval = 59, inline = "fl", group = gEn)
+if todMin >= flatH * 60 + flatM and todMin < 1080
+    strategy.cancel_all()
+    strategy.close_all("Flat 16:52")
+    resting := false
+    st := 0

@@ -1,7 +1,7 @@
 //@version=6
 // Hasa Power Hour M5: the user's Magic 5 Strategy (entries + M5 Stop trail) run only in the power hour:
-// sweeps counted from 15:30, new entries 15:45-16:52 ET; trades open at 15:59 are closed then, later ones by 16:59. Needs ETH (bars after 16:15) and a 1M chart.
-// Backtest (old 16:52 close) 2026-01-01..2026-12-07, MNQ 1m, regular session only: 15 trades, 33% win, PF 0.55, -$54.50 on 1 contract.
+// sweeps counted from 15:30, new entries 15:45-15:53 ET, everything closed at 15:59. 1M chart.
+// Backtest 2026-01-01..2026-12-07, MNQ 1m (Magic 5 rules, entries 15:45-15:53): 1 trade in 11 months (-$14). The M5 setup almost never forms this late.
 // Magic 5 Strategy (Task 6a: pillars 2-3 state machine added to the Task 5 skeleton): inputs, shared HTF levels, liquidity and chart-TF detections.
 // The state machine, orders and stop engine are added in Tasks 6-8. NO orders, alerts or webhooks are created here.
 // Detection code is copied from trading_playbook.pine ("Trading Playbook") and marked // SHARED:<name>.
@@ -137,8 +137,8 @@ agBigLen     = input.int(20, "Aggressive: average body over N bars, P9 (placehol
 agBigMin     = input.int(1, "Aggressive: at least N big-body candles in the trend direction, P9 (placeholder)", minval = 1, group = gEn)
 entStartH    = input.int(15, "New entries from hour / minute (ET)", minval = 0, maxval = 23, inline = "es", group = gEn)
 entStartM    = input.int(45, "", minval = 0, maxval = 59, inline = "es", group = gEn)
-entEndH      = input.int(16, "New entries until hour / minute (ET)", minval = 0, maxval = 23, inline = "ee", group = gEn)
-entEndM      = input.int(52, "", minval = 0, maxval = 59, inline = "ee", group = gEn)
+entEndH      = input.int(15, "New entries until hour / minute (ET)", minval = 0, maxval = 23, inline = "ee", group = gEn)
+entEndM      = input.int(53, "", minval = 0, maxval = 59, inline = "ee", group = gEn)
 
 gSt = "Stops"
 stopTooBig = input.bool(false, "Stop too big (filter: wick 0.5 entry, still too big = no trade)", group = gSt, tooltip = "OFF by default (backtesting): the stop size is reported, the trade is not filtered.")
@@ -2157,7 +2157,7 @@ if evOn and evTxt != "" and time >= timenow - evDays * 86400000
 // Detected from the bars themselves (syminfo.session misreported an RTH chart): any intraday bar before 09:30 or from 16:15 ET = ETH (the NQ RTH chart runs to 16:15).
 var label sessWarn = na
 var bool sawEth = false
-if timeframe.isintraday and (todMin < 570 or todMin >= 1020)
+if timeframe.isintraday and (todMin < 570 or todMin >= 975)
     sawEth := true
 if barstate.islast and sawEth and na(sessWarn)
     sessWarn := label.new(bar_index, low, "Magic 5 Strategy: chart is on ETH. The rules use RTH: switch the chart to RTH (regular hours).", xloc.bar_index, yloc.price, color.red, label.style_label_up, color.white, size.small)
@@ -2176,15 +2176,12 @@ if barstate.islast
         dgT.cell(1, i, vl.get(i), text_color = color.white, bgcolor = color.new(color.black, 30), text_size = size.small)
 
 
-// Hasa: a trade open at 15:59 ET is closed then. Trades entered 16:00-16:52 ride the M5 stop,
-// with a safety close at 16:59 (before the 17:00 futures halt). Setups and working orders stay alive after 15:59 so entries until 16:52 still fire.
-flatH = input.int(15, "Close open trades at hour / minute (ET)", minval = 0, maxval = 23, inline = "fl", group = gEn)
+// Hasa: everything is closed at 15:59 ET, no matter what; working orders and setups are dropped.
+flatH = input.int(15, "Close everything at hour / minute (ET)", minval = 0, maxval = 23, inline = "fl", group = gEn)
 flatM = input.int(59, "", minval = 0, maxval = 59, inline = "fl", group = gEn)
 flat1 = flatH * 60 + flatM
-if strategy.position_size != 0 and (todMin == flat1 or (todMin > flat1 and todMin[1] < flat1))
-    strategy.close_all("Close 15:59")
-if todMin >= 1019 and todMin < 1080
+if todMin >= flat1 and todMin < 1080
     strategy.cancel_all()
-    strategy.close_all("Close 16:59")
+    strategy.close_all("Close 15:59")
     resting := false
     st := 0

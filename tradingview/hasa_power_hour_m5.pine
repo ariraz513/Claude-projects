@@ -1,6 +1,6 @@
 //@version=6
 // Hasa Power Hour M5: the user's Magic 5 Strategy (entries + M5 Stop trail) run only in the power hour:
-// sweeps counted from 15:30, new entries 15:45-15:53 ET, everything closed at 15:59. 1M chart.
+// sweeps of the closest equal high / low formed since 09:30, counted from 15:30, new entries 15:45-15:53 ET, everything closed at 15:59. 1M chart.
 // Backtest 2026-01-01..2026-12-07, MNQ 1m (Magic 5 rules, entries 15:45-15:53): 1 trade in 11 months (-$14). The M5 setup almost never forms this late.
 // Magic 5 Strategy (Task 6a: pillars 2-3 state machine added to the Task 5 skeleton): inputs, shared HTF levels, liquidity and chart-TF detections.
 // The state machine, orders and stop engine are added in Tasks 6-8. NO orders, alerts or webhooks are created here.
@@ -112,6 +112,9 @@ swReclaim   = input.int(3, "Sweep sharp and fast: a 1M body closes back within N
 swMaxBeyond = input.int(5, "Sweep doesn't hang around: at most N 1M candles beyond the level in total, P3 (placeholder)", minval = 1, group = gSw)
 swStartH    = input.int(15, "Sweep counted from this hour (ET), P4 (Hasa: 15:30)", minval = 0, maxval = 23, group = gSw)
 swStartM    = input.int(30, "Sweep counted from this minute (ET), P4 (Hasa: 15:30)", minval = 0, maxval = 59, group = gSw)
+lqFromH     = input.int(9, "Hasa: equal highs / lows formed since hour / minute (ET)", minval = 0, maxval = 23, inline = "lqf", group = gSw)
+lqFromM     = input.int(30, "", minval = 0, maxval = 59, inline = "lqf", group = gSw)
+lqNearOnly  = input.bool(true, "Hasa: only the equal high / low closest to price can be swept", group = gSw)
 swReqSFP    = input.bool(false, "Require SFP (sweep candle closes back inside the level), P10 (placeholder)", group = gSw, tooltip = "OFF: an SFP only adds confidence and is logged. ON: trade only after an SFP-shaped sweep, so the backtest can compare the two.")
 
 gBi = "Bias"
@@ -1115,6 +1118,7 @@ type Lv
     bool  runOpen = false
     bool  sfp     = false
     int   t       = na    // bar time the level was added (debug export: the replay ignores it before this)
+    bool  near    = false // Hasa: was the closest untouched level on its side when price first traded through it
 
 // sweep.py find_sweep, incremental. Returns true on the bar the sweep is confirmed (first close >= 1 tick back, within
 // swReclaim bars of the first trade-through, and at most swMaxBeyond consecutive bars beyond). No lookahead.
@@ -1695,8 +1699,9 @@ if sweepWin and (snapBar or (new15 and st == 0))
         if timeframe.in_seconds() <= 900 and not na(q15H)
             lqSwingCalc(lqTmp, q15H, q15T, f15H, 1, "15M", sH)
             lqSwingCalc(lqTmp, q15L, q15T, -f15L, -1, "15M", sL)
+    int lqFrom = timestamp(NY, year(time, NY), month(time, NY), dayofmonth(time, NY), lqFromH, lqFromM)
     for q in lqTmp
-        if not q.swept
+        if not q.swept and q.t0 >= lqFrom
             dgLv += 1
             addLevel(lvs, q.px, -q.side)   // highs (LQ side 1) swept = short bias (-1); lows swept = long bias (+1)
 
@@ -1720,8 +1725,19 @@ if dbgExport and expObsDone and expDay == dayKey and expLogDay != dayKey
 // ───────── 1. New sweeps (replay step 1) ─────────
 bool newSetup = false
 if sweepWin
+    // Hasa: the closest untouched equal low (highest) and equal high (lowest); a level keeps the flag it had when first traded through.
+    float nearLo = na
+    float nearHi = na
     for v in lvs
-        if v.phase < 2 and findSweep(v)
+        if v.phase == 0
+            if v.side == 1
+                nearLo := na(nearLo) ? v.px : math.max(nearLo, v.px)
+            else
+                nearHi := na(nearHi) ? v.px : math.min(nearHi, v.px)
+    for v in lvs
+        if v.phase == 0
+            v.near := v.px == (v.side == 1 ? nearLo : nearHi)
+        if v.phase < 2 and findSweep(v) and (v.near or not lqNearOnly)
             Zone zn = htfZoneForSweep(snapZ, v.px)
             dgFire += 1
             dgZoneHit += na(zn) ? 0 : 1
